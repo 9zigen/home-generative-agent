@@ -323,6 +323,287 @@ def test_rule_semantic_key_for_lock_rule() -> None:
     assert "predicate=unlocked" in key
 
 
+@pytest.mark.parametrize(
+    ("title", "presence_path", "template_id"),
+    [
+        (
+            "Front door unlocked while home",
+            "derived.anyone_home",
+            "unlocked_lock_when_home",
+        ),
+        (
+            "Front door unlocked while away",
+            "not derived.anyone_home",
+            "unlocked_lock_while_away",
+        ),
+    ],
+)
+def test_door_named_lock_rule_covers_its_candidate_issue_1138(
+    title: str, presence_path: str, template_id: str
+) -> None:
+    """
+    A door-named lock keys subject=lock, like the lock rule it registers.
+
+    It keyed subject=entry_door, so the active rule never covered its own
+    proposal and discovery could propose it again (issue #1138).
+    """
+    candidate = {
+        "title": title,
+        "summary": f"{title}: lock.front_door_lock reports unlocked.",
+        "pattern": "lock unlocked",
+        "suggested_type": "security_state",
+        "evidence_paths": [
+            "entities[entity_id=lock.front_door_lock].state",
+            presence_path,
+        ],
+    }
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert normalized.template_id == template_id
+    rule_key = rule_semantic_key(
+        {
+            "rule_id": normalized.rule_id,
+            "template_id": normalized.template_id,
+            "params": normalized.params,
+        }
+    )
+    candidate_key = candidate_semantic_key(candidate)
+    assert rule_key is not None
+    assert candidate_key is not None
+    assert "subject=lock" in candidate_key
+    assert rule_key_covers_candidate_key(rule_key, candidate_key)
+
+
+def test_door_named_lock_beside_a_door_sensor_keys_the_door_issue_1138() -> None:
+    """A cited door contact still keys subject=entry_door next to a lock."""
+    candidate = {
+        "title": "Front door open while away",
+        "summary": "binary_sensor.front_door is open while nobody is home.",
+        "pattern": "entry open",
+        "evidence_paths": [
+            "entities[entity_id=binary_sensor.front_door].state",
+            "entities[entity_id=lock.front_door_lock].state",
+            "not derived.anyone_home",
+        ],
+    }
+    key = candidate_semantic_key(candidate)
+    assert key is not None
+    assert "subject=entry_door" in key
+    assert key.endswith("|entities=binary_sensor.front_door")
+
+
+def _rule_key_for(candidate: dict[str, Any]) -> str | None:
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    return rule_semantic_key(
+        {
+            "rule_id": normalized.rule_id,
+            "template_id": normalized.template_id,
+            "params": normalized.params,
+        }
+    )
+
+
+def _lock_away_candidate(
+    title: str, *lock_ids: str, extra_paths: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    return {
+        "title": title,
+        "summary": f"{title}: {', '.join(lock_ids)} reports unlocked.",
+        "pattern": "lock unlocked",
+        "evidence_paths": [
+            *(f"entities[entity_id={lock_id}].state" for lock_id in lock_ids),
+            "not derived.anyone_home",
+            *extra_paths,
+        ],
+    }
+
+
+def test_away_lock_rule_key_is_home_0_issue_1138() -> None:
+    rule_key = _rule_key_for(
+        _lock_away_candidate("Front door unlocked while away", "lock.front_door_lock")
+    )
+    assert rule_key == (
+        "v1|subject=lock|predicate=unlocked|night=any|home=0|scope=any|"
+        "entities=lock.front_door_lock"
+    )
+
+
+def test_away_lock_rule_does_not_cover_an_alarm_proposal_issue_1138() -> None:
+    """An alarm-plus-lock candidate takes the alarm route, so no lock key."""
+    alarm_candidate = {
+        "title": "Alarm disarmed and front door unlocked while away",
+        "pattern": "alarm disarmed and lock unlocked",
+        "evidence_paths": [
+            "entities[entity_id=alarm_control_panel.house].state",
+            "entities[entity_id=lock.front_door_lock].state",
+            "not derived.anyone_home",
+        ],
+    }
+    normalized = normalize_candidate(alarm_candidate)
+    assert normalized is not None
+    assert normalized.template_id == "alarm_state_mismatch"
+    lock_rule_key = _rule_key_for(
+        _lock_away_candidate("Front door unlocked while away", "lock.front_door_lock")
+    )
+    candidate_key = candidate_semantic_key(alarm_candidate)
+    assert lock_rule_key is not None
+    assert candidate_key is not None
+    assert "subject=lock" not in candidate_key
+    assert not rule_key_covers_candidate_key(lock_rule_key, candidate_key)
+
+
+def test_night_worded_lock_proposal_is_covered_by_its_rule_issue_1138() -> None:
+    """The lock rules never gate on night, so night wording keys night=any."""
+    candidate = _lock_away_candidate(
+        "Front door unlocked while away at night",
+        "lock.front_door_lock",
+        extra_paths=("derived.is_night",),
+    )
+    rule_key = _rule_key_for(candidate)
+    candidate_key = candidate_semantic_key(candidate)
+    assert rule_key is not None
+    assert candidate_key is not None
+    assert rule_key_covers_candidate_key(rule_key, candidate_key)
+
+
+def test_one_lock_rule_does_not_cover_a_two_lock_proposal_issue_1138() -> None:
+    candidate = _lock_away_candidate(
+        "Doors unlocked while away", "lock.front_door_lock", "lock.back_door_lock"
+    )
+    candidate_key = candidate_semantic_key(candidate)
+    assert candidate_key is not None
+    for lock_id in ("lock.front_door_lock", "lock.back_door_lock"):
+        rule_key = _rule_key_for(
+            _lock_away_candidate("Front door unlocked while away", lock_id)
+        )
+        assert rule_key is not None
+        assert not rule_key_covers_candidate_key(rule_key, candidate_key)
+
+
+def _entry_away_candidate(title: str, *entity_ids: str) -> dict[str, Any]:
+    return {
+        "title": title,
+        "pattern": "entry open",
+        "evidence_paths": [
+            *(f"entities[entity_id={entity_id}].state" for entity_id in entity_ids),
+            "not derived.anyone_home",
+        ],
+    }
+
+
+def test_door_named_non_entries_fall_back_to_the_cited_cover_issue_1138() -> None:
+    """Different covers beside door-named lights and switches key apart."""
+    garage = _entry_away_candidate(
+        "Garage door open while away", "cover.garaz", "light.garage_door_light"
+    )
+    patio = _entry_away_candidate(
+        "Patio door open while away", "cover.terasa", "switch.patio_door_indicator"
+    )
+    assert candidate_semantic_key(garage) == (
+        "v1|subject=entry_door|predicate=open|night=any|home=0|scope=any|"
+        "entities=cover.garaz"
+    )
+    assert candidate_semantic_key(patio) == (
+        "v1|subject=entry_door|predicate=open|night=any|home=0|scope=any|"
+        "entities=cover.terasa"
+    )
+
+
+def test_door_named_non_entry_alone_has_no_key_issue_1138() -> None:
+    candidate = _entry_away_candidate(
+        "Garage door open while away", "light.garage_door_light"
+    )
+    assert candidate_semantic_key(candidate) is None
+
+
+@pytest.mark.parametrize(
+    ("candidate", "template_id"),
+    [
+        (
+            {
+                "title": "Motion without camera activity",
+                "summary": "Motion with no camera activity.",
+                "pattern": "motion without camera",
+                "evidence_paths": [
+                    "entities[entity_id=binary_sensor.hall_motion].state",
+                    "entities[entity_id=camera.front_door].state",
+                ],
+            },
+            "motion_without_camera_activity",
+        ),
+        (
+            {
+                "title": "Motion while away",
+                "summary": "Motion detected while nobody is home.",
+                "pattern": "motion",
+                "evidence_paths": [
+                    "entities[entity_id=binary_sensor.hall_motion].state",
+                    "entities[entity_id=light.entry_light].state",
+                    "not derived.anyone_home",
+                ],
+            },
+            "motion_detected_while_away",
+        ),
+    ],
+)
+def test_door_named_non_entry_beside_another_subject_keeps_its_key_issue_1138(
+    candidate: dict[str, Any], template_id: str
+) -> None:
+    """
+    A door-named camera or light is context for another subject.
+
+    The candidate is about the motion sensor it cites, so it keeps
+    that key and its own rule still covers it. Returning no key here would
+    take it out of dedup altogether.
+    """
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert normalized.template_id == template_id
+    rule_key = rule_semantic_key(
+        {
+            "rule_id": normalized.rule_id,
+            "template_id": normalized.template_id,
+            "params": normalized.params,
+        }
+    )
+    candidate_key = candidate_semantic_key(candidate)
+    assert rule_key is not None
+    assert candidate_key is not None
+    assert rule_key_covers_candidate_key(rule_key, candidate_key)
+
+
+@pytest.mark.parametrize(
+    ("title", "entity_ids", "subject_entities"),
+    [
+        (
+            "Bedroom window open while away",
+            ("binary_sensor.bedroom_window", "switch.bedroom_window_heater"),
+            ("entry_window", "binary_sensor.bedroom_window"),
+        ),
+        (
+            "Front door open while away",
+            ("cover.front_door", "light.front_door_light"),
+            ("entry_door", "cover.front_door"),
+        ),
+        (
+            "Front door open while away",
+            ("front_door",),
+            ("entry_door", "front_door"),
+        ),
+    ],
+)
+def test_entry_keys_keep_only_entry_domains_issue_1138(
+    title: str, entity_ids: tuple[str, ...], subject_entities: tuple[str, str]
+) -> None:
+    """Window filter, cover IDs and domainless legacy IDs."""
+    subject, entities = subject_entities
+    assert candidate_semantic_key(_entry_away_candidate(title, *entity_ids)) == (
+        f"v1|subject={subject}|predicate=open|night=any|home=0|scope=any|"
+        f"entities={entities}"
+    )
+
+
 def test_candidate_semantic_key_any_window_no_entity_paths() -> None:
     candidate = {
         "title": "Open windows while no one home at night",
@@ -2515,7 +2796,8 @@ def test_environmental_threshold_candidate_keeps_context() -> None:
     any_key = candidate_semantic_key(any_hour)
     assert night_key is not None
     assert any_key is not None
-    assert "predicate=power_anomaly" in night_key
+    # Keyed as the threshold rule it registers (#1197).
+    assert "predicate=power_threshold|" in night_key
     assert "night=1" in night_key
     assert "night=any" in any_key
     assert night_key != any_key
@@ -2984,6 +3266,27 @@ def test_entry_evidence_open_prose_keeps_open_predicate() -> None:
     )
     key = candidate_semantic_key(candidate)
     assert key is not None
+    # "Left open for long" registers an open-too-long rule on the door, so
+    # the candidate keys as that rule (#1171): still the door, not the CO2.
+    assert key == (
+        "v1|subject=entity|predicate=state_duration|entities=cover.garage_door|state=on"
+    )
+
+
+def test_entry_evidence_open_prose_without_duration_keeps_open_predicate() -> None:
+    """The same mutation guard, on a candidate with no duration (#541, #1171)."""
+    candidate = _env_statistical_candidate(
+        candidate_id="candidate_garage_co2_door",
+        title="CO2 rises when the garage door opens",
+        summary="Garage CO2 rises when the garage door is open.",
+        pattern="entry_watch",
+        evidence_paths=[
+            "entities[cover.garage_door].state",
+            "entities[sensor.garage_co2].state",
+        ],
+    )
+    key = candidate_semantic_key(candidate)
+    assert key is not None
     assert "subject=entry_door" in key
     assert "predicate=open" in key
 
@@ -3049,3 +3352,674 @@ def test_comma_threshold_prose_keeps_context_in_key() -> None:
     key = candidate_semantic_key(candidate)
     assert key is not None
     assert "night=1" in key
+
+
+# ---------------------------------------------------------------------------
+# Low-side thresholds (#958)
+# ---------------------------------------------------------------------------
+
+
+def _threshold_rule(**params: object) -> dict[str, object]:
+    return {
+        "rule_id": "r",
+        "template_id": "sensor_threshold_condition",
+        "params": {"sensor_entity_id": "sensor.crawlspace_temperature", **params},
+    }
+
+
+def _env_candidate(
+    summary: str, entity_id: str = "sensor.crawlspace_temperature"
+) -> dict[str, Any]:
+    return {
+        "candidate_id": "crawlspace_freeze_risk",
+        "title": "Crawlspace Freeze Risk",
+        "summary": summary,
+        "pattern": f"{entity_id} state",
+        "suggested_type": "environment",
+        "confidence_hint": 0.7,
+        "evidence_paths": [f"entities[entity_id={entity_id}].state"],
+    }
+
+
+def test_a_freeze_rule_and_an_overheat_rule_on_one_sensor_are_two_rules() -> None:
+    """One key for both would drop the second proposal as a duplicate."""
+    high = rule_semantic_key(_threshold_rule(threshold=35))
+    low = rule_semantic_key(_threshold_rule(threshold=3, below=True))
+
+    assert high == (
+        "v1|subject=sensor|predicate=power_threshold|night=any|home=any"
+        "|scope=any|entities=sensor.crawlspace_temperature"
+    )
+    assert low == (
+        "v1|subject=sensor|predicate=power_threshold_below|night=any|home=any"
+        "|scope=any|entities=sensor.crawlspace_temperature"
+    )
+
+
+def test_a_freeze_proposal_keys_apart_from_the_other_kinds() -> None:
+    """A freeze warning was dropped as a duplicate of either other (#958)."""
+    freeze = candidate_semantic_key(_env_candidate("Temperature drops below 3."))
+    overheat = candidate_semantic_key(_env_candidate("Temperature rises above 35."))
+    unusual = candidate_semantic_key(_env_candidate("Temperature is unusual."))
+
+    assert freeze is not None
+    assert "predicate=power_threshold_below" in freeze
+    assert freeze not in {overheat, unusual}
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "Temperature drops below 3.",
+        "Temperature drops below 3 at night.",
+        "Temperature drops below 3 while nobody is home.",
+    ],
+)
+def test_a_low_side_rule_covers_its_own_proposal(summary: str) -> None:
+    """Without it the approved rule is proposed again and again."""
+    candidate = _env_candidate(summary)
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert normalized.params.get("below") is True
+
+    rule_key = rule_semantic_key(normalized.as_dict())
+    candidate_key = candidate_semantic_key(candidate)
+
+    assert rule_key is not None
+    assert candidate_key is not None
+    assert rule_key_covers_candidate_key(rule_key, candidate_key)
+
+
+def test_an_unusual_value_rule_does_not_cover_a_freeze_proposal() -> None:
+    """It did, so the freeze warning could never be promoted (#958 review)."""
+    baseline_rule = {
+        "rule_id": "r",
+        "template_id": "baseline_deviation",
+        "params": {"entity_id": "sensor.crawlspace_temperature"},
+    }
+    rule_key = rule_semantic_key(baseline_rule)
+    freeze = candidate_semantic_key(_env_candidate("Temperature drops below 3."))
+    unusual = candidate_semantic_key(_env_candidate("Temperature is unusual."))
+
+    assert rule_key is not None
+    assert freeze is not None
+    assert unusual is not None
+    assert not rule_key_covers_candidate_key(rule_key, freeze)
+    assert rule_key_covers_candidate_key(rule_key, unusual)
+
+
+@pytest.mark.parametrize(
+    ("summary", "entity_id"),
+    [
+        ("Temperature drops below 3.", "sensor.crawlspace_temperature"),
+        ("Temperature below \u201318.", "sensor.freezer_temperature"),
+        ("Temperature rises above 35.", "sensor.crawlspace_temperature"),
+        ("Temperature exceeds 100, at night.", "sensor.crawlspace_temperature"),
+        ("Below 5 or above 30.", "sensor.crawlspace_temperature"),
+        ("Temperature normally stays below 25.", "sensor.crawlspace_temperature"),
+        ("Temperature under 50 percent of normal.", "sensor.crawlspace_temperature"),
+        ("Drops below 2 standard deviations.", "sensor.crawlspace_temperature"),
+        ("Changes rapidly in under 30 seconds.", "sensor.crawlspace_temperature"),
+        ("Temperature below " + "9" * 400, "sensor.crawlspace_temperature"),
+        ("Washer power drops below 5 W.", "sensor.washer_power"),
+        ("Heater power lost: drops below 3.", "sensor.crawlspace_temperature"),
+        ("Humidity is unusual.", "sensor.bath_humidity"),
+        ("Alert if temperature remains below 3.", "sensor.crawlspace_temperature"),
+        ("Falls below -2\u03c3 of its mean.", "sensor.crawlspace_temperature"),
+        ("Humidity below 30% of the time.", "sensor.bath_humidity"),
+    ],
+)
+def test_the_key_names_the_side_exactly_when_the_rule_has_it(
+    summary: str, entity_id: str
+) -> None:
+    """The key module mirrors the normalizer's reading of the threshold."""
+    candidate = _env_candidate(summary, entity_id)
+    normalized = normalize_candidate(candidate)
+    low_side_rule = (
+        normalized is not None
+        and normalized.template_id == "sensor_threshold_condition"
+        and normalized.params.get("below") is True
+    )
+
+    key = candidate_semantic_key(candidate) or ""
+
+    assert ("predicate=power_threshold_below" in key) is low_side_rule
+
+
+@pytest.mark.parametrize(
+    "power_path",
+    [
+        "entities[entity_id=sensor.heater_power].state",
+        "entities[entity_id=heater_power].state",
+        "sensor.heater_power.state",
+    ],
+)
+def test_power_evidence_in_any_shape_keeps_the_key_off_the_low_side(
+    power_path: str,
+) -> None:
+    """The normalizer sees the power sensor in each of these shapes."""
+    candidate = _env_candidate("Attic temperature drops below 3 at night.")
+    candidate["evidence_paths"] = [*candidate["evidence_paths"], power_path]
+
+    normalized = normalize_candidate(candidate)
+    key = candidate_semantic_key(candidate) or ""
+
+    assert normalized is not None
+    assert normalized.template_id != "sensor_threshold_condition"
+    assert "predicate=power_threshold_below" not in key
+
+
+def test_a_low_side_rule_covers_a_proposal_citing_two_sensors() -> None:
+    """The key named both sensors and the rule one, so it never covered."""
+    candidate = _env_candidate("Crawlspace temperature drops below 3.")
+    candidate["evidence_paths"] = [
+        "entities[entity_id=sensor.crawlspace_temperature].state",
+        "entities[entity_id=sensor.crawlspace_uptime].state",
+        "entities[entity_id=sensor.attic_humidity].state",
+    ]
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert normalized.params.get("below") is True
+
+    rule_key = rule_semantic_key(normalized.as_dict())
+    candidate_key = candidate_semantic_key(candidate)
+
+    assert rule_key is not None
+    assert rule_key == candidate_key
+
+
+@pytest.mark.parametrize(
+    "extra_path",
+    [
+        # Not sensors: the normalizer does not count them as power evidence.
+        "entities[entity_id=switch.heater_power].state",
+        "entities[entity_id=sensor.crawlspace_temperature].attributes.power_source",
+        "entities[entity_id=binary_sensor.mains_power].state",
+        # A second sensor in dot notation: the rule may land on it.
+        "sensor.attic_temperature.state",
+        "attic_temperature",
+    ],
+)
+def test_the_low_side_key_reads_evidence_as_the_normalizer_does(
+    extra_path: str,
+) -> None:
+    """Whatever else is cited, the rule and the key agree."""
+    candidate = _env_candidate("Temperature drops below 3 at night.")
+    candidate["evidence_paths"] = [*candidate["evidence_paths"], extra_path]
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert normalized.params.get("below") is True
+
+    assert rule_semantic_key(normalized.as_dict()) == candidate_semantic_key(candidate)
+
+
+def _own_rule_key(candidate: dict[str, Any]) -> str | None:
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    return rule_semantic_key(
+        {
+            "rule_id": normalized.rule_id,
+            "template_id": normalized.template_id,
+            "params": normalized.params,
+        }
+    )
+
+
+_LOCK_DURATION_RULE_KEY = (
+    "v1|subject=entity|predicate=state_duration|entities=lock.front|state=unlocked"
+)
+
+
+def test_lock_duration_rule_covers_its_candidate_issue_1165() -> None:
+    """An approved 'unlocked for too long' rule covers its own proposal."""
+    candidate = {
+        "title": "Front lock unlocked for more than 2 hours",
+        "summary": "lock.front has been unlocked for more than 2 hours.",
+        "pattern": "lock unlocked for a long time",
+        "evidence_paths": ["entities[entity_id=lock.front].state"],
+    }
+    rule_key = _own_rule_key(candidate)
+    candidate_key = candidate_semantic_key(candidate)
+    assert rule_key == _LOCK_DURATION_RULE_KEY
+    assert candidate_key is not None
+    assert rule_key_covers_candidate_key(rule_key, candidate_key)
+
+
+def test_offline_sensor_beside_a_lock_keys_its_own_rule_issue_1165() -> None:
+    """
+    A sensor offline 'for 2 hours' next to a lock keys its availability rule.
+
+    The normalizer's availability branch runs before its lock-duration
+    branch, so this registers unavailable_sensors; it must not key as the
+    lock, where an active lock-duration rule would hide it (#1168 review).
+    """
+    candidate = {
+        "title": "Lock bridge offline for 2 hours",
+        "summary": "binary_sensor.lock_bridge_connectivity unreachable for 2 hours.",
+        "pattern": "sensor offline",
+        "evidence_paths": [
+            "entities[entity_id=lock.front].state",
+            "entities[entity_id=binary_sensor.lock_bridge_connectivity].state",
+        ],
+    }
+    rule_key = _own_rule_key(candidate)
+    candidate_key = candidate_semantic_key(candidate)
+    assert rule_key is not None
+    assert candidate_key is not None
+    assert rule_key_covers_candidate_key(rule_key, candidate_key)
+    assert not rule_key_covers_candidate_key(_LOCK_DURATION_RULE_KEY, candidate_key)
+
+
+@pytest.mark.parametrize(
+    ("title", "other_path"),
+    [
+        (
+            "Motion at night for 10 minutes while alarm disarmed, front lock locked",
+            "entities[entity_id=binary_sensor.hall_motion].state",
+        ),
+        # A bare dot-notation path the normalizer reads as an entry.
+        (
+            "Door open for 2 hours while the lock stays locked",
+            "binary_sensor.garage_door.state",
+        ),
+        # A motion-named cover is still an entry to the normalizer.
+        (
+            "Door open for 2 hours while the lock stays locked",
+            "entities[entity_id=cover.motionblinds_garage_door].state",
+        ),
+    ],
+)
+def test_lock_duration_rule_does_not_hide_other_proposals_issue_1165(
+    title: str, other_path: str
+) -> None:
+    """Candidates the normalizer sends elsewhere do not key as the lock."""
+    evidence = ["entities[entity_id=lock.front].state", other_path]
+    if "alarm" in title:
+        evidence.append("entities[entity_id=alarm_control_panel.house].state")
+    candidate = {
+        "title": title,
+        "summary": title,
+        "pattern": title.lower(),
+        "evidence_paths": evidence,
+    }
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert normalized.params.get("entity_id") != "lock.front"
+    candidate_key = candidate_semantic_key(candidate)
+    assert candidate_key is not None
+    assert not rule_key_covers_candidate_key(_LOCK_DURATION_RULE_KEY, candidate_key)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"confidence_hint": None},
+        {"confidence_hint": "high"},
+        {"candidate_id": "lock_\ud800"},
+    ],
+)
+def test_malformed_stored_lock_candidate_still_keys_issue_1165(
+    extra: dict[str, Any],
+) -> None:
+    """A stored record the normalizer cannot read still gets a key."""
+    candidate = {
+        "title": "Front lock unlocked for more than 2 hours",
+        "summary": "lock.front has been unlocked for more than 2 hours.",
+        "pattern": "lock unlocked for a long time",
+        "evidence_paths": ["entities[entity_id=lock.front].state"],
+        **extra,
+    }
+    candidate_key = candidate_semantic_key(candidate)
+    assert candidate_key is not None
+    assert "entities=lock.front" in candidate_key
+
+
+def _issue_1166_candidate(summary: str) -> dict[str, Any]:
+    return {
+        "candidate_id": "hallway_motion_while_away",
+        "title": "Hallway while away",
+        "summary": summary,
+        "pattern": "state_change",
+        "confidence_hint": 0.6,
+        "evidence_paths": [
+            "entities[entity_id=binary_sensor.hallway_motion].state",
+            "not derived.anyone_home",
+        ],
+    }
+
+
+def test_inactivity_proposal_is_not_keyed_as_motion_issue_1166() -> None:
+    """
+    An inactivity proposal and a motion rule on one sensor stay distinct.
+
+    The normalizer refuses the inactivity proposal, so an active motion rule
+    must not hide it as covered, and it must not suppress a later genuine
+    motion proposal for the same sensor.
+    """
+    inactivity = _issue_1166_candidate(
+        "No motion for 24 hours on binary_sensor.hallway_motion while away."
+    )
+    motion = _issue_1166_candidate(
+        "binary_sensor.hallway_motion detects motion while no one is home."
+    )
+    assert normalize_candidate(inactivity) is None
+    normalized = normalize_candidate(motion)
+    assert normalized is not None
+    rule_key = rule_semantic_key(normalized.as_dict())
+    motion_key = candidate_semantic_key(motion)
+    inactivity_key = candidate_semantic_key(inactivity)
+    assert rule_key is not None
+    assert rule_key == motion_key
+    assert inactivity_key is not None
+    assert "predicate=inactivity" in inactivity_key
+    assert _effective_dedup_key(inactivity) != _effective_dedup_key(motion)
+    assert not rule_key_covers_candidate_key(rule_key, inactivity_key)
+
+
+def test_subjectless_inactivity_gets_no_semantic_key_issue_1166() -> None:
+    """Inactivity with no motion entity falls back to identity-hash dedup."""
+    candidate = _issue_1166_candidate("No motion for 24 hours while away.")
+    candidate["evidence_paths"] = ["not derived.anyone_home"]
+    assert normalize_candidate(candidate) is None
+    assert candidate_semantic_key(candidate) is None
+
+
+def test_baseline_wording_keeps_the_motion_key_issue_1166() -> None:
+    """A proposal that names the trigger keys like the rule it becomes."""
+    candidate = _issue_1166_candidate(
+        "No motion is expected while away; alert when "
+        "binary_sensor.hallway_motion detects motion."
+    )
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert rule_semantic_key(normalized.as_dict()) == candidate_semantic_key(candidate)
+
+
+def _issue_1166_alarm_candidate(summary: str) -> dict[str, Any]:
+    return {
+        "candidate_id": "hallway_motion_alarm_night",
+        "title": "Hallway at night",
+        "summary": summary,
+        "pattern": "state_change",
+        "confidence_hint": 0.6,
+        "evidence_paths": [
+            "entities[entity_id=alarm_control_panel.house].state",
+            "entities[entity_id=binary_sensor.hallway_motion].state",
+            "derived.is_night",
+        ],
+    }
+
+
+def test_alarm_route_inactivity_is_not_keyed_as_disarmed_issue_1166() -> None:
+    """On the alarm route, inactivity keys apart from the alarm-motion rule."""
+    motion = _issue_1166_alarm_candidate("Motion at night while the alarm is disarmed.")
+    inactivity = _issue_1166_alarm_candidate(
+        "No motion for 24 hours at night while the alarm is disarmed."
+    )
+    normalized = normalize_candidate(motion)
+    assert normalized is not None
+    assert normalized.template_id == "motion_detected_at_night_while_alarm_disarmed"
+    assert normalize_candidate(inactivity) is None
+    rule_key = rule_semantic_key(normalized.as_dict())
+    inactivity_key = candidate_semantic_key(inactivity)
+    assert rule_key is not None
+    assert inactivity_key is not None
+    assert "predicate=inactivity" in inactivity_key
+    assert inactivity_key != candidate_semantic_key(motion)
+    assert not rule_key_covers_candidate_key(rule_key, inactivity_key)
+
+
+def _alarm_only_candidate(summary: str) -> dict[str, Any]:
+    return {
+        "candidate_id": "alarm_disarmed_while_away",
+        "title": "Alarm disarmed while away",
+        "summary": summary,
+        "pattern": "state_change",
+        "confidence_hint": 0.6,
+        "evidence_paths": [
+            "entities[entity_id=alarm_control_panel.house].state",
+            "not derived.anyone_home",
+        ],
+    }
+
+
+def test_alarm_only_inactivity_wording_keeps_the_disarmed_key_issue_1166() -> None:
+    """
+    Without a motion entity, "no motion" does not move an alarm proposal's key.
+
+    The normalizer still maps both proposals to alarm_state_mismatch, so they
+    must key alike (#1167 review).
+    """
+    plain = _alarm_only_candidate("The alarm is disarmed while nobody is home.")
+    no_motion = _alarm_only_candidate(
+        "The alarm is disarmed while nobody is home and no motion is detected."
+    )
+    for candidate in (plain, no_motion):
+        normalized = normalize_candidate(candidate)
+        assert normalized is not None
+        assert normalized.template_id == "alarm_state_mismatch"
+    key = candidate_semantic_key(no_motion)
+    assert key is not None
+    assert "predicate=disarmed" in key
+    assert key == candidate_semantic_key(plain)
+
+
+def test_vmd_inactivity_does_not_share_a_motion_key_issue_1166() -> None:
+    """A refused VMD inactivity proposal keys apart from a VMD motion proposal."""
+    inactivity = _issue_1166_candidate("binary_sensor.hall_vmd stayed idle while away.")
+    motion = _issue_1166_candidate("binary_sensor.hall_vmd turns on while away.")
+    for candidate in (inactivity, motion):
+        candidate["evidence_paths"] = [
+            "entities[entity_id=binary_sensor.hall_vmd].state",
+            "not derived.anyone_home",
+        ]
+    assert normalize_candidate(inactivity) is None
+    assert normalize_candidate(motion) is not None
+    inactivity_key = candidate_semantic_key(inactivity)
+    assert inactivity_key is not None
+    assert "predicate=inactivity" in inactivity_key
+    assert inactivity_key != candidate_semantic_key(motion)
+
+
+@pytest.mark.parametrize(
+    "extra_path",
+    [
+        "entities[entity_id=binary_sensor.front_door].state",
+        "entities[entity_id=lock.front_door].state",
+    ],
+)
+def test_inactivity_keys_on_the_motion_sensor_issue_1166(extra_path: str) -> None:
+    """
+    An inactivity proposal citing a door or lock keys as inactivity on the motion sensor.
+
+    The normalizer refuses it before its door and lock routes, so an active
+    door or lock rule must not cover it.
+    """
+    candidate = _issue_1166_candidate(
+        "binary_sensor.hallway_motion stayed off at night while the alarm is "
+        "disarmed and the front door is part of the alarm."
+    )
+    candidate["evidence_paths"] = [
+        "entities[entity_id=binary_sensor.hallway_motion].state",
+        "entities[entity_id=alarm_control_panel.house].state",
+        extra_path,
+        "derived.is_night",
+    ]
+    assert normalize_candidate(candidate) is None
+    key = candidate_semantic_key(candidate)
+    assert key is not None
+    assert "subject=motion|predicate=inactivity" in key
+    assert key.endswith("entities=binary_sensor.hallway_motion")
+
+
+def test_mains_alarm_wording_does_not_share_the_disarmed_key_issue_1166() -> None:
+    """Main's inactivity wording on the alarm route keys apart from alarm motion."""
+    evidence = [
+        "entities[entity_id=binary_sensor.hallway_motion].state",
+        "entities[entity_id=alarm_control_panel.house].state",
+        "derived.is_night",
+    ]
+    inactivity = _issue_1166_candidate(
+        "No motion for 24 hours at night while the alarm is disarmed."
+    )
+    motion = _issue_1166_candidate("Motion at night while the alarm is disarmed.")
+    for candidate in (inactivity, motion):
+        candidate["evidence_paths"] = evidence
+    assert normalize_candidate(inactivity) is None
+    assert normalize_candidate(motion) is not None
+    assert candidate_semantic_key(inactivity) != candidate_semantic_key(motion)
+
+
+def test_staleness_wording_beside_a_door_is_still_refused_issue_1166() -> None:
+    """The staleness exemption does not apply when a door route would run first."""
+    candidate = _issue_1166_candidate(
+        "Motion sensor stayed off all day while the alarm is disarmed at night; "
+        "last seen yesterday with the door closed."
+    )
+    candidate["evidence_paths"] = [
+        "entities[entity_id=binary_sensor.hallway_motion].state",
+        "entities[entity_id=alarm_control_panel.home].state",
+        "entities[entity_id=binary_sensor.front_door].state",
+        "derived.is_night",
+    ]
+    assert normalize_candidate(candidate) is None
+    key = candidate_semantic_key(candidate)
+    assert key is not None
+    assert "subject=motion|predicate=inactivity" in key
+
+
+# --- #1197: a high-side threshold rule covers its own proposal ------------- #
+
+
+@pytest.mark.parametrize(
+    ("summary", "entity_ids"),
+    [
+        ("Temperature rises above 35.", ["sensor.crawlspace_temperature"]),
+        ("Temperature rises above 35 at night.", ["sensor.crawlspace_temperature"]),
+        (
+            "Temperature exceeds 86 °F while nobody is home.",
+            ["sensor.crawlspace_temperature"],
+        ),
+        ("Heater power above 1500 W.", ["sensor.heater_power"]),
+        ("Heater power above 1.5 kW at night.", ["sensor.heater_power"]),
+        # The rule lands on the power sensor, not the alphabetically first.
+        (
+            "Heater power above 1500 W while away.",
+            ["sensor.a_uptime", "sensor.heater_power"],
+        ),
+        (
+            "Attic temperature above 40.",
+            ["sensor.a_uptime", "sensor.attic_temperature"],
+        ),
+    ],
+)
+def test_a_high_side_rule_covers_its_own_proposal(
+    summary: str, entity_ids: list[str]
+) -> None:
+    """Without it, approved overheat rules were proposed again and again."""
+    candidate = _env_candidate(summary, entity_ids[0])
+    candidate["evidence_paths"] = [
+        f"entities[entity_id={entity_id}].state" for entity_id in entity_ids
+    ]
+    if "nobody" in summary or "away" in summary:
+        candidate["evidence_paths"].append("not derived.anyone_home")
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert normalized.template_id == "sensor_threshold_condition"
+    assert normalized.params.get("below") is not True
+
+    rule_key = rule_semantic_key(normalized.as_dict())
+    candidate_key = candidate_semantic_key(candidate)
+
+    assert candidate_key is not None
+    assert "predicate=power_threshold|" in candidate_key
+    # Equal, not only covered: discovery drops a re-proposal on equality.
+    assert rule_key is not None
+    assert rule_key == candidate_key
+    assert rule_key_covers_candidate_key(rule_key, candidate_key)
+
+
+def test_a_narrower_high_side_rule_does_not_cover_a_wider_proposal() -> None:
+    """An overheat rule only while away says nothing while someone is home."""
+    away_rule = rule_semantic_key(_threshold_rule(threshold=35, require_away=True))
+    any_time = candidate_semantic_key(_env_candidate("Temperature rises above 35."))
+
+    assert away_rule is not None
+    assert any_time is not None
+    assert not rule_key_covers_candidate_key(away_rule, any_time)
+
+
+def test_an_unusual_value_rule_does_not_cover_an_overheat_proposal() -> None:
+    """Different ideas on one sensor: each needs its own rule (#1197)."""
+    baseline_rule = rule_semantic_key(
+        {
+            "rule_id": "r",
+            "template_id": "baseline_deviation",
+            "params": {"entity_id": "sensor.crawlspace_temperature"},
+        }
+    )
+    overheat = candidate_semantic_key(_env_candidate("Temperature rises above 35."))
+
+    assert baseline_rule is not None
+    assert overheat is not None
+    assert not rule_key_covers_candidate_key(baseline_rule, overheat)
+
+
+@pytest.mark.parametrize(
+    ("summary", "entity_id"),
+    [
+        ("Temperature rises above 35.", "sensor.crawlspace_temperature"),
+        ("Temperature exceeds 100, at night.", "sensor.crawlspace_temperature"),
+        ("Below 5 or above 30.", "sensor.crawlspace_temperature"),
+        ("Temperature normally stays below 25.", "sensor.crawlspace_temperature"),
+        ("Temperature under 50 percent of normal.", "sensor.crawlspace_temperature"),
+        ("Washer power above 5 W.", "sensor.washer_power"),
+        ("Washer power drops below 5 W.", "sensor.washer_power"),
+        ("Humidity is unusual.", "sensor.bath_humidity"),
+        ("Humidity above 70% for an hour.", "sensor.bath_humidity"),
+        ("Power deviates 30% from baseline.", "sensor.washer_power"),
+    ],
+)
+def test_the_key_names_the_high_side_exactly_when_the_rule_has_it(
+    summary: str, entity_id: str
+) -> None:
+    """The key module mirrors the normalizer's reading of a high-side rule."""
+    candidate = _env_candidate(summary, entity_id)
+    normalized = normalize_candidate(candidate)
+    high_side_rule = (
+        normalized is not None
+        and normalized.template_id == "sensor_threshold_condition"
+        and normalized.params.get("below") is not True
+    )
+
+    key = candidate_semantic_key(candidate) or ""
+
+    assert ("predicate=power_threshold|" in key) is high_side_rule
+
+
+@pytest.mark.parametrize("limit", ["above 30", "below 3"])
+def test_an_entry_proposal_naming_a_threshold_keeps_its_own_key(limit: str) -> None:
+    """It registers an entry rule: keyed as the temperature rule, one hid the other."""
+    context = ["not derived.anyone_home", "derived.is_night"]
+    temperature = "entities[entity_id=sensor.attic_temperature].state"
+    window = _env_candidate(
+        f"Window left open with temperature {limit} while away at night."
+    )
+    window["evidence_paths"] = [
+        "entities[entity_id=binary_sensor.attic_contact].state",
+        temperature,
+        *context,
+    ]
+    threshold = _env_candidate(f"Temperature {limit} while away at night.")
+    threshold["evidence_paths"] = [temperature, *context]
+
+    normalized = normalize_candidate(window)
+    assert normalized is not None
+    assert normalized.template_id != "sensor_threshold_condition"
+    window_key = candidate_semantic_key(window)
+    threshold_key = candidate_semantic_key(threshold)
+
+    assert window_key is not None
+    assert threshold_key is not None
+    assert "predicate=power_threshold" in threshold_key
+    assert window_key != threshold_key

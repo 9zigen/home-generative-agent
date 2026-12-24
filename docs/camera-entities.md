@@ -269,6 +269,8 @@ Active only in `notify_on_anomaly` mode. Repeated low-value notifications are su
 
 **Stored captions are kept for 30 days** ([#709](https://github.com/goruck/home-generative-agent/issues/709)). Every analyzed batch stores its caption, whether it notified or not, so a scene that keeps recurring always has a recent caption and stays deduplicated. A caption not written for 30 days is deleted with its embedding, every hour, the first time an hour after Home Assistant starts; a scene that has not been seen for that long notifies once more when it returns. The first run after upgrading deletes all older captions in batches of 2,000, pausing between batches.
 
+**Asking about past camera activity** ([#1253](https://github.com/goruck/home-generative-agent/issues/1253)). The stored captions are also what the agent reads when you ask about the past, such as "what did the cameras see this week?" or "was anyone at the front door yesterday?". It can go back as far as the captions are kept, 30 days, and needs the Database to be set up. A busy camera's captions are thinned evenly across the period you ask about, so the answer is drawn from a sample over a long period, not from every caption.
+
 **Lexical fast path:** A 30-minute window suppresses repeated artifact captions (nighttime glare, monochrome blur, empty walkway descriptions) even when the vector score falls below the threshold.
 
 ---
@@ -325,7 +327,7 @@ With the house cooldown set to N seconds:
 
 Semantic deduplication in `notify_on_anomaly` mode depends on the VLM producing **consistent captions** for the same scene. If two snapshots of an unchanged porch are described differently, the similarity score will be low and every event summary will appear novel — resulting in a notification per event.
 
-Small models like `moondream` are too inconsistent for reliable dedup. Use a model with tested caption stability: `gemma3:4b` (the smallest tested option — reproduces the same core scene across repeated captions of identical frames) or a **7B-class vision model** such as `qwen2.5vl:7b`. The default Ollama VLM model is `qwen3-vl:8b`.
+Small models like `moondream` are too inconsistent for reliable dedup. Use a model with tested caption stability: `gemma3:4b` (the smallest tested option — reproduces the same core scene across repeated captions of identical frames) or a **7B-class vision model** such as `qwen2.5vl:7b`. The default Ollama VLM model is `qwen3.5:9b`.
 
 If you are using `always_notify` mode, VLM consistency affects caption quality but not notification volume.
 
@@ -348,6 +350,7 @@ The video pipeline enforces a per-entry semaphore that limits concurrent VLM and
 | `video_analyzer_mode` | `disable` | Notification mode: disable / notify_on_anomaly / always_notify |
 | `video_analyzer_uniqueness_enabled` | `false` | Enable perceptual hash (dHash) pre-filter to skip visually identical frames before VLM analysis. **Caveat:** drops near-duplicate snapshots, removing the visual continuity the summary model uses to narrate motion. Only enable if a nearly-static scene generates excessive duplicates and you accept that motion context may be lost. Capture loops driven by a ring-mqtt `event_select` event apply the filter regardless of this setting (see [Ring cameras via ring-mqtt](#ring-cameras-via-ring-mqtt)). |
 | `video_analyzer_event_recording_enabled` | `false` | Download the event MP4 from the `recordingUrl` a ring-mqtt `event_select` entity publishes (Ring Protect) and analyze up to 8 frames from it in place of the retained snapshot. Needs ffmpeg. See [Ring cameras via ring-mqtt](#ring-cameras-via-ring-mqtt). |
+| `video_analyzer_recording_max_frames` | `8` | How many frames (1 to 8) of one event recording are analyzed, spread evenly from first to last (a single frame is the middle one). Each frame is one camera-model call, so a lower number frees a shared GPU sooner (for example for a voice request) at the cost of seeing less of the event. Does not change the number of notifications: each recording sends at most one. |
 | `video_analyzer_notification_cooldown_s` | `0` | Seconds (0 to 600) after a sounding camera notification during which later ones from that camera replace the same card quietly. `0` = off. See [Notification cooldown](#notification-cooldown). |
 | `video_analyzer_house_notification_cooldown_s` | `0` | Seconds (0 to 60) after a sounding camera notification during which a notification from any camera posts its card quietly; that camera then stays quiet for its camera cooldown (or the house cooldown, if longer). The first Unknown Person still sounds. `0` = off. Start around 15 s: per-camera analysis can put one event's decisions 10 to 30 s apart. See [House notification cooldown](#house-notification-cooldown). |
 | `video_analyzer_motion_camera_map` | *(empty)* | Explicit `binary_sensor: camera` overrides, one per line. Use when automatic resolution picks the wrong camera. |

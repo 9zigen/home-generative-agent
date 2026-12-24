@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
 
 from custom_components.home_generative_agent.const import (
+    LOW_BATTERY_SENSORS_TEMPLATE,
     SENTINEL_OCCUPANCY_ARMED_STATES,
 )
 
@@ -20,19 +22,32 @@ from .evidence_paths import (
     NOT_ANYONE_HOME_PATH,
     NOT_ANYONE_HOME_TEXT_PATTERN,
     PresenceSignal,
+    camera_evidence_entity_ids,
+    candidate_attached_inactivity_signal,
+    candidate_inactivity_signal,
+    candidate_pattern_prose,
+    cites_camera_activity,
+    diurnal_class_entity_ids,
+    evidence_device_classes,
     has_derived_path,
+    inactivity_route_exempt,
     is_derived_path,
+    motion_class_entity_ids,
     network_client_direction,
     network_client_keys,
     network_posture_expected,
     network_posture_keys,
     night_signal,
     presence_signal,
+    states_unknown_person,
+    threshold_sensor_kind,
+    usable_environmental_class_entity_ids,
+    usable_motion_class_entity_ids,
 )
 
 SUPPORTED_TEMPLATES = {
     "alarm_disarmed_open_entry",
-    "low_battery_sensors",
+    LOW_BATTERY_SENSORS_TEMPLATE,
     "motion_detected_at_night_while_alarm_disarmed",
     "motion_detected_at_night_while_away",
     "motion_detected_while_away",
@@ -106,7 +121,7 @@ _HOURS_THRESHOLD_PATTERN = re.compile(
     r"(\d+(?:\.\d+)?)\s*(?:hour|hr)s?",
     re.IGNORECASE,
 )
-# Mirrored by discovery_semantic._NUMERIC_THRESHOLD_RE / _has_numeric_threshold
+# Mirrored by discovery_semantic._NUMERIC_THRESHOLD_RE / _threshold_side
 # (hard parity requirement, issue #541): the keying module's context-collapse
 # detector must flip on the same threshold detection as this module's
 # sensor_threshold_condition routing, including _extract_threshold_numeric's
@@ -119,11 +134,64 @@ _HOURS_THRESHOLD_PATTERN = re.compile(
 # for over 2 hours" previously registered threshold=2), and the trailing
 # digit/comma/dot lookahead stops backtracking from shaving a blocked
 # number down to its first digits ("above 30 minutes" must not read 3).
+# A dot or comma after the number blocks it only when a digit follows:
+# "drops below 3." and "exceeds 100, at night" end a sentence or a clause
+# and were not read as thresholds at all (#958).
+# What may not follow a threshold number, shared by both sides (#958 review):
+# a duration ("under 30 seconds", "below the 7-day average" has no number
+# before "day", "below 7-day average" has), a multiple or a statistic ("2x",
+# "2 standard deviations", "5th percentile"), a share ("50% of normal", but
+# "80% of the time" is a reading) and a
+# digit, which would mean the number was cut short. Mirrored by
+# discovery_semantic._NOT_A_READING; change both together.
+_NOT_A_READING = (
+    r"(?!\s*-?\s*(?:hours?|hrs?|h|minutes?|mins?|seconds?|secs?|s|days?|d|weeks?"
+    r"|wks?|months?|x|times|sigma|\u03c3|std|stddev|sd|standard deviations?"
+    r"|st|nd|rd|th)\b)"
+    r"(?!\s*(?:%|percent)\s*of\b(?!\s+the\s+time\b))"
+    r"(?!\d|[.,]\d)"
+)
 _NUMERIC_THRESHOLD_PATTERN = re.compile(
     r"(?:>|above|exceeds?|over|more than|greater than)\s*"
-    r"(\d{1,3}(?:,\d{3})+|\d+,\d{1,2}|\d+(?:\.\d+)?)"
-    r"(?!\s*(?:hour|hr|minute|min)s?\b)(?![\d,.])"
+    r"(\d{1,3}(?:,\d{3})+|\d+,\d{1,2}|\d+(?:\.\d+)?)" + _NOT_A_READING
 )
+# The low side ("drops below 3", "under 30%", "< -5"): a freeze or dry-air
+# warning (#958). Mirrored by discovery_semantic._LOW_THRESHOLD_RE; change both
+# together. Unlike the high side it takes zero and negative values ("below
+# 0"), which are ordinary on the low side. The words need a word start:
+# "thunder 5" is not "under 5". The minus may be a hyphen, a minus sign, an
+# en dash or a non-breaking hyphen.
+_LOW_THRESHOLD_PATTERN = re.compile(
+    r"(?:<=?|(?<![a-z])(?:below|under|beneath|less than|lower than))\s*"
+    r"([-\u2212\u2013\u2011]?(?:\d{1,3}(?:,\d{3})+|\d+,\d{1,2}|\d+(?:\.\d+)?))"
+    + _NOT_A_READING
+)
+# Wording before a low-side number, in the same clause, that makes it the
+# NORMAL range and not the alert: "normally stays below 60%", "never under
+# 5", "fails to drop below 25". A rule built from it would fire on every
+# ordinary reading, so the number is not read (#958 review). Kept to words
+# that say "normal" outright, and ended by a comma or an alert word
+# ("normally around 20, alert if it drops below 3"): "stays below 3", "not
+# heated and drops below 3" and "remains below 30%" are alerts as often as
+# not. Mirrored by
+# discovery_semantic._LOW_SIDE_NORMAL_RE.
+_LOW_SIDE_NORMAL_PATTERN = re.compile(
+    r"\b(?:normally|usually|typically|generally|never|fails? to|failing to)\b"
+    r"(?:(?!\b(?:alert|warn|notify|flag|if|when)\b)[^.;:!?,])*$"
+)
+_LOW_SIDE_LOOKBACK = 60
+# The power unit written after a high-side threshold ("above 1.5 kW"), read
+# so the rule can compare in watts whatever unit the sensor reports in
+# (#957). The text is lower-cased, so a bare "mw" could be milliwatts or
+# megawatts and is left unread; the spelled-out words are not ambiguous.
+# Not a power unit when more follows: an energy ("watt-hours", "kw h"), a
+# rate or a density ("w/m2", "kw per hour"), or "w/" for "with".
+_THRESHOLD_POWER_UNIT_PATTERN = re.compile(
+    r"\s*(kilowatts?|kw|milliwatts?|megawatts?|watts?|w)\b"
+    r"(?![-\s\u00b7\u22c5.]*(?:h|hr|hrs|hours?)\b)"
+    r"(?!\s*(?:/|per\b))"
+)
+_THRESHOLD_POWER_UNITS = {"k": "kW", "mi": "mW", "me": "MW", "w": "W"}
 _MAX_PERCENT = 100.0
 _DEFAULT_DURATION_HOURS = 2.0
 _DEFAULT_STALE_HOURS = 24.0
@@ -133,6 +201,33 @@ _MIN_MULTI_ENTRY_COUNT = 2
 _DURATION_TERMS_PATTERN = re.compile(
     r"\b(?:duration|extended|prolonged|for|since|long)\b"
 )
+# A lock left unlocked for some time (#1170): a number with a unit, or a
+# phrase that says "too long". A bare "for", "since" or "long" is not one:
+# "Low battery alert for front door lock" and "unlocked while away, alert for
+# safety" are no duration. The number is a whole token ("1,5", ".5" and "-5"
+# are not read as 5, nor "lock.10h" as 10 hours), and a time before or after
+# something else ("2 days ago", "10 minutes after everyone leaves") is not how
+# long the lock stays unlocked.
+_NOT_RELATIVE = r"(?!\s+(?:ago|after|before|later|earlier|from\s+now)\b)"
+_LOCK_DURATION_AMOUNT_PATTERN = re.compile(
+    r"(?<![\w.,\-\u2212\u2013])(?<!\d\s)(?<!\d\u00a0)(?<!\d\u202f)"
+    r"(\d+(?:\.\d+)?)[\s-]*(minutes?|mins?|hours?|hrs?|h|days?)\b"
+    r"(?![.,]\d)" + _NOT_RELATIVE
+)
+# Spelled-out amounts, in hours.
+_LOCK_DURATION_WORDS: tuple[tuple[re.Pattern[str], float], ...] = (
+    (re.compile(r"\bhalf\s+an\s+hour\b" + _NOT_RELATIVE), 0.5),
+    (re.compile(r"(?<!half\s)\b(?:an|one)\s+hour\b" + _NOT_RELATIVE), 1.0),
+    (re.compile(r"\b(?:a|one)\s+day\b" + _NOT_RELATIVE), 24.0),
+)
+_LOCK_DURATION_PHRASE_PATTERN = re.compile(
+    r"\b(?:too\s+long|extended|prolonged|(?:a\s+)?long\s+(?:time|periods?))\b"
+)
+_HOURS_PER_UNIT = {"m": 1 / 60, "h": 1.0, "d": 24.0}
+# The longest unlocked time read; a longer one is no threshold Sentinel can
+# use (a huge one overflows the evaluator's timedelta), so the default
+# applies.
+_MAX_LOCK_DURATION_HOURS = 30 * 24.0
 # Qualitative hours phrases ("many hours", "several hours") are durations even
 # without a digit; bare "night hours"/"daytime hours" phrasing is not.
 _QUALITATIVE_HOURS_PATTERN = re.compile(
@@ -206,6 +301,8 @@ _CYCLICAL_LOAD_TOKENS: frozenset[str] = frozenset(
 # the cycle. Whole-token matched like _ENVIRONMENTAL_SIGNAL_TERMS.
 _DIURNAL_ENV_TOKENS = ("illuminance", "lux")
 _ALARM_STATES = ("armed_home", "armed_away", "armed_night", "disarmed", "triggered")
+# States that send a candidate citing an alarm panel to alarm_state_mismatch.
+_ALARM_MISMATCH_TERMS = ("armed_home", "armed_away", "armed_night", "disarmed")
 _UNKNOWN_TERMS = (
     "unknown",
     "unrecognized",
@@ -223,7 +320,6 @@ _PERSON_TERMS = (
     "residents",
 )
 _CAMERA_TERMS = ("camera", "cam")
-_MIN_CAMERA_TOKEN_LEN = 3
 # Explicit someone-is-home phrasing. Availability prose routinely contains
 # incidental home wording ("sensors around the home"), which must not scope
 # an outage rule to occupied hours — the while_home evaluator is silent
@@ -370,10 +466,13 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
         [
             str(candidate.get("title", "")),
             str(candidate.get("summary", "")),
-            str(candidate.get("pattern", "")),
+            candidate_pattern_prose(candidate),
             str(candidate.get("suggested_type", "")),
         ]
     ).lower()
+    # Inactivity proposals ask to alert on the absence of motion, which no
+    # motion template can express (issues #1162, #1166).
+    inactive = candidate_inactivity_signal(candidate)
     # candidate_id is often the only English surface when the discovery LLM
     # writes title/summary in the home's locale (issue #522: Czech prose
     # whose low-battery signal lives solely in
@@ -387,11 +486,34 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
     # silently broadening to the 40% default (issue #522 Codex adversarial).
     # Prose patterns run first, so an explicit percent in the summary wins.
     battery_threshold_text = f"{text} {_SLUG_TOKEN_SPLIT_RE.sub(' ', slug_text)}"
+    # What Home Assistant says a cited sensor is, recorded by the discovery
+    # engine: a motion sensor or an environmental reading whose entity ID is
+    # in the home's language carries no English name to match (#961, #962).
+    # Each counts only where the name it stands in for would: see the two
+    # helpers in evidence_paths.py.
+    all_motion_class_ids = motion_class_entity_ids(candidate)
+    motion_class_ids = usable_motion_class_entity_ids(candidate, text)
+    env_class_ids = usable_environmental_class_entity_ids(
+        candidate, low_battery=_has_low_battery_signal(text, slug_text)
+    )
+    diurnal_class_ids = diurnal_class_entity_ids(candidate) & env_class_ids
     lock_ids = _find_entity_ids(evidence_paths, "lock")
     alarm_id = _find_entity_id(evidence_paths, "alarm_control_panel")
-    entry_ids = _find_entry_entity_ids(evidence_paths)
+    entry_ids = _find_entry_entity_ids(evidence_paths, motion_class_ids)
+    # A door-named motion sensor (binary_sensor.playroomdoor_vmd3_0) is what
+    # the candidate's "door"/"window" prose refers to, so it must not hand
+    # that wording to some other evidence entity through the text fallback or
+    # the any-window selector below (issue #1136 review).
+    motion_named_entry_ids = _find_motion_named_entry_ids(
+        evidence_paths, motion_class_ids
+    )
     entry_ids_from_text = False
-    if not entry_ids and not lock_ids and alarm_id is None:
+    if (
+        not entry_ids
+        and not lock_ids
+        and alarm_id is None
+        and not motion_named_entry_ids
+    ):
         # Entity IDs follow the user's locale (e.g. Czech "okno" for window),
         # so keyword matching on the ID can miss real entry sensors. The
         # candidate text is usually English — fall back to it (issue #504;
@@ -400,16 +522,20 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
         # Skipped when lock/alarm entities resolved: lock candidates routinely
         # say "door" ("front door lock"), and a promoted non-entry sensor
         # would defeat the `not entry_ids` guards on those branches.
-        entry_ids = _find_text_entry_entity_ids(evidence_paths, text)
+        # Every motion sensor by class, whatever the text says: none of
+        # them is the door or window the prose names.
+        entry_ids = _find_text_entry_entity_ids(
+            evidence_paths, text, all_motion_class_ids
+        )
         entry_ids_from_text = bool(entry_ids)
-    motion_ids = _find_motion_entity_ids(evidence_paths)
+    motion_ids = _find_motion_entity_ids(evidence_paths, motion_class_ids)
     if not motion_ids:
         # Discovery sometimes emits index-based evidence paths
         # (entities[31].state, issue #518) that cannot resolve to an entity
         # ID — the index is only meaningful against the snapshot the
         # candidate was drafted from. The prose names the sensor directly,
         # so fall back to motion-named dot-notation IDs found in the text.
-        motion_ids = _find_text_motion_entity_ids(text)
+        motion_ids = _find_text_motion_entity_ids(text, motion_class_ids)
     person_ids = _find_entity_ids(evidence_paths, "person")
     sensor_ids = _find_sensor_entity_ids(evidence_paths)
     availability_ids = _find_availability_entity_ids(evidence_paths)
@@ -422,7 +548,7 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
         # are not some other recognizable sensor kind (same tolerant
         # pattern as the issue #504 entry fallback).
         battery_sensor_ids = _find_text_battery_sensor_entity_ids(evidence_paths)
-    camera_id = _find_camera_id(evidence_paths, candidate)
+    camera_id = _find_camera_id(evidence_paths)
     has_night = _has_night_signal(evidence_paths, text)
     presence = _presence_signal(evidence_paths, text)
     # Text-derived kind only for text-derived entry IDs — keyword-derived IDs
@@ -432,6 +558,17 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
         text, _PERSON_TERMS
     )
     has_camera_signal = camera_id is not None or _contains_any(text, _CAMERA_TERMS)
+    # A stranger on camera is what the proposal is about; an alarm state, a
+    # motion sensor or the word "window" beside it is context. The branches
+    # for those run first, so each leaves such a proposal to the
+    # unknown-person branches (issue #1241). A camera only named in the text
+    # counts when an any-camera rule can be built, which needs occupancy.
+    # "camera" in full: "cam" also matches "came".
+    unknown_person_on_camera = (
+        has_unknown_person_signal
+        and states_unknown_person(text, evidence_paths)
+        and (camera_id is not None or ("camera" in text and presence != "any"))
+    )
     summary = {
         "alarm_id": alarm_id,
         "lock_ids": lock_ids,
@@ -458,6 +595,8 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
         and has_night
         and _contains_any(text, ("motion", "vmd"))
         and _contains_any(text, ("alarm", "disarmed"))
+        and not inactive
+        and not unknown_person_on_camera
     ):
         default_rule_id = "motion_detected_at_night_while_alarm_disarmed"
         return NormalizationResult(
@@ -483,6 +622,8 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
         and presence == "home"
         and _contains_any(text, ("motion", "vmd"))
         and _contains_any(text, ("alarm", "disarmed"))
+        and not inactive
+        and not unknown_person_on_camera
     ):
         default_rule_id = (
             f"motion_while_alarm_disarmed_and_home_present_{alarm_id.replace('.', '_')}"
@@ -504,6 +645,38 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 is_sensitive=False,
                 suggested_actions=["close_entry"],
             )
+        )
+
+    # A proposal that ties a lack of motion to a motion sensor ("the motion
+    # sensor stayed off all day") is refused here rather than skipped by each
+    # motion route: skipped, it fell through to a rule about something else
+    # it cites (alarm_disarmed_open_entry on a door, a lock duration,
+    # baseline_deviation on a temperature sensor), which the user never asked
+    # for (issue #1166 review). Wording only main's #1163 rule matches keeps
+    # main's routing, since that rule also matches lock and door proposals
+    # that mention a quiet motion sensor. Availability, low-battery and
+    # staleness proposals keep their own routes below, unless they cite a
+    # door, lock or alarm, whose routes run first.
+    if (
+        motion_ids
+        and candidate_attached_inactivity_signal(candidate)
+        and (
+            entry_ids
+            or lock_ids
+            or alarm_id
+            or not (
+                inactivity_route_exempt(text)
+                or _low_battery_route_applies(text, slug_text, battery_sensor_ids)
+            )
+        )
+    ):
+        return NormalizationResult(
+            normalized=None,
+            reason_code="unsupported_pattern",
+            details={
+                "reason": "alerting on a lack of motion is not supported",
+                **summary,
+            },
         )
 
     # motion_detected_at_night_while_away (issue #516): binary_sensor motion
@@ -533,6 +706,7 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
         presence=presence,
         text=text,
         slug_text=slug_text,
+        inactive=inactive,
     )
     # Contrastive any-hour phrasing suppresses the night gate so "day or
     # night" candidates keep the all-hours coverage they proposed instead of
@@ -566,12 +740,20 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
     # shipped v3.22 capture to avoid rule-key churn — see TODOS.md):
     # unknown-person candidates keep routing to the camera templates below
     # (is_sensitive high-confidence must not silently downgrade to a low
-    # advisory rule), and camera-evidence candidates keep their
-    # motion_without_camera_activity correlation semantics (issue #518
-    # adversarial review). Severity and confidence follow the proposal
+    # advisory rule), and candidates that cite a camera's activity
+    # (camera_activity[...]) keep their motion_without_camera_activity
+    # correlation semantics (issue #518 adversarial review). A candidate
+    # that only names a camera entity beside its motion sensor stays here:
+    # the camera rule ignores occupancy, so it could alert while someone is
+    # home and stay silent while away (issue #1220). Severity and
+    # confidence follow the proposal
     # (daytime motion while away has more benign explanations than night
     # motion, hence low/0.6 vs medium/0.8).
-    if is_away_motion and not has_unknown_person_signal and camera_id is None:
+    if (
+        is_away_motion
+        and not has_unknown_person_signal
+        and not cites_camera_activity(evidence_paths)
+    ):
         return NormalizationResult(
             normalized=NormalizedRule(
                 rule_id=_candidate_rule_id(
@@ -609,7 +791,8 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
         alarm_id
         and not motion_ids
         and not entry_ids
-        and _contains_any(text, ("armed_home", "armed_away", "armed_night", "disarmed"))
+        and not unknown_person_on_camera
+        and _contains_any(text, _ALARM_MISMATCH_TERMS)
     ):
         detected_state = _extract_alarm_state(text) or "armed_home"
         effective_presence = presence if presence != "any" else "home"
@@ -624,6 +807,16 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 reason_code="unsupported_pattern",
                 details={
                     "reason": f"{detected_state} with home presence is not a mismatch",
+                    **summary,
+                },
+            )
+        # Away modes are made for an empty home (issue #1251).
+        if detected_state in ALARM_AWAY_ARMED_STATES and effective_presence == "away":
+            return NormalizationResult(
+                normalized=None,
+                reason_code="unsupported_pattern",
+                details={
+                    "reason": f"{detected_state} with away presence is not a mismatch",
                     **summary,
                 },
             )
@@ -643,7 +836,9 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 severity="low",
                 confidence=float(candidate.get("confidence_hint", 0.85)),
                 is_sensitive=False,
-                suggested_actions=["alarm_control_panel.alarm_disarm"],
+                suggested_actions=alarm_mismatch_suggested_actions(
+                    detected_state, effective_presence
+                ),
             )
         )
 
@@ -688,15 +883,18 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
             )
         )
 
-    # entity_state_duration: lock unlocked for too long.
+    # entity_state_duration: lock unlocked for too long. Only for an unlock
+    # held for a real duration, and never for a low-battery proposal, which
+    # the lock-battery branch below reads (#1170).
     if (
         lock_ids
         and not entry_ids
-        and _has_duration_signal(text)
-        and _contains_any(text, ("lock", "unlocked"))
+        and "unlock" in text
+        and _has_lock_duration_signal(text)
+        and not _has_low_battery_signal(text, slug_text)
     ):
         lock_id = lock_ids[0]
-        threshold_hours = _extract_threshold_hours(text)
+        threshold_hours = _extract_lock_duration_hours(text)
         default_rule_id = f"lock_unlocked_duration_{lock_id.replace('.', '_')}"
         return NormalizationResult(
             normalized=NormalizedRule(
@@ -753,8 +951,10 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
             )
         return NormalizationResult(
             normalized=NormalizedRule(
-                rule_id=_candidate_rule_id(candidate, default="low_battery_sensors"),
-                template_id="low_battery_sensors",
+                rule_id=_candidate_rule_id(
+                    candidate, default=LOW_BATTERY_SENSORS_TEMPLATE
+                ),
+                template_id=LOW_BATTERY_SENSORS_TEMPLATE,
                 params={
                     "sensor_entity_ids": battery_sensor_ids,
                     "threshold": _extract_threshold_percent(
@@ -890,8 +1090,10 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
         )
     if (
         not entry_ids
+        and not motion_named_entry_ids
         and has_night
         and presence == "away"
+        and not unknown_person_on_camera
         and _contains_any(text, ("open", "window"))
     ):
         return NormalizationResult(
@@ -945,11 +1147,40 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
             )
         )
 
+    # The unknown-person rules need to know whether anyone is home. Without
+    # that, the proposal is refused rather than handed to the motion branch
+    # below, or to the alarm branch it skipped above: the user would get a
+    # rule about something else (issue #1241).
+    if unknown_person_on_camera and (
+        (motion_ids and not inactive)
+        or (alarm_id and _contains_any(text, _ALARM_MISMATCH_TERMS))
+    ):
+        return NormalizationResult(
+            normalized=None,
+            reason_code="unsupported_pattern",
+            details={
+                "reason": "an unknown-person rule needs a home or away condition",
+                **summary,
+            },
+        )
+
     if (
         motion_ids
         and camera_id
         and _contains_any(text, ("motion", "camera", "activity"))
+        and not inactive
     ):
+        if len(camera_evidence_entity_ids(evidence_paths)) > 1:
+            # The rule holds one camera, so motion in one area would alert
+            # that a camera in another area is idle (issue #1241).
+            return NormalizationResult(
+                normalized=None,
+                reason_code="unsupported_pattern",
+                details={
+                    "reason": "a motion-without-camera rule watches one camera",
+                    **summary,
+                },
+            )
         return NormalizationResult(
             normalized=NormalizedRule(
                 rule_id=f"motion_without_camera_{camera_id.replace('.', '_')}",
@@ -969,14 +1200,13 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
     # only via the conjunctive signal so an incidental "low" substring in a
     # slug ("slow", "flow") cannot route a non-battery candidate here
     # (issue #522 security review).
-    if battery_sensor_ids and (
-        _contains_any(text, ("battery", "low", "below"))
-        or _has_low_battery_signal(text, slug_text)
-    ):
+    if _low_battery_route_applies(text, slug_text, battery_sensor_ids):
         return NormalizationResult(
             normalized=NormalizedRule(
-                rule_id=_candidate_rule_id(candidate, default="low_battery_sensors"),
-                template_id="low_battery_sensors",
+                rule_id=_candidate_rule_id(
+                    candidate, default=LOW_BATTERY_SENSORS_TEMPLATE
+                ),
+                template_id=LOW_BATTERY_SENSORS_TEMPLATE,
                 params={
                     "sensor_entity_ids": battery_sensor_ids,
                     "threshold": _extract_threshold_percent(
@@ -1000,12 +1230,17 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
     # detectors — without this leg a promoted temperature/humidity candidate
     # would land unsupported.
     non_battery_sensor_ids = [s for s in sensor_ids if s not in battery_sensor_ids]
-    if non_battery_sensor_ids and (
-        _has_power_energy_signal(text)
-        or any(_has_power_energy_signal(eid) for eid in non_battery_sensor_ids)
-        or _environmental_statistical_signal(text, non_battery_sensor_ids)
-    ):
-        threshold = _extract_threshold_numeric(text)
+    power_signal = _has_power_energy_signal(text) or any(
+        _has_power_energy_signal(eid) for eid in non_battery_sensor_ids
+    )
+    environmental_signal = _environmental_statistical_signal(
+        text, non_battery_sensor_ids, env_class_ids
+    )
+    if non_battery_sensor_ids and (power_signal or environmental_signal):
+        # The low side is for environmental readings only (#958).
+        environmental_rule = environmental_signal and not power_signal
+        limit = _extract_threshold(text, low_side=environmental_rule)
+        threshold = None if limit is None else limit[0]
         # Prefer the sensor that carries the routing signal in its ID: a
         # candidate bundling a contextual sensor with the measurement sensor
         # (sensor.a_uptime + sensor.z_attic_temperature) would otherwise
@@ -1013,15 +1248,31 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
         # (Codex adversarial review, reproduced; also fixes the same shape
         # for power candidates). Stable sort keeps the alphabetical order
         # within each group.
+        # A name outranks a device class: a class decides only among
+        # sensors no name picked, so a power proposal that also cites a
+        # thermometer named in the home's language stays on the power sensor
+        # (review of #962).
         preferred_sensor_ids = sorted(
             non_battery_sensor_ids,
             key=lambda s: (
-                not (_has_power_energy_signal(s) or _has_environmental_signal(s))
+                0
+                if _has_power_energy_signal(s) or _has_environmental_signal(s)
+                else 1
+                if s in env_class_ids
+                else 2
             ),
         )
         sensor_id = preferred_sensor_ids[0]
         if threshold is not None:
             default_rule_id = f"sensor_threshold_{sensor_id.replace('.', '_')}"
+            below = limit is not None and limit[1]
+            severity, suggested_actions = _threshold_rule_urgency(
+                sensor_id,
+                evidence_device_classes(candidate).get(sensor_id),
+                text,
+                environmental=environmental_rule,
+                below=below,
+            )
             return NormalizationResult(
                 normalized=NormalizedRule(
                     rule_id=_candidate_rule_id(candidate, default=default_rule_id),
@@ -1032,11 +1283,25 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
                         "require_night": has_night,
                         "require_away": presence == "away",
                         "require_home": presence == "home",
+                        # Only on a low-side rule, so a high-side rule's
+                        # params stay what they were before #958.
+                        **({"below": True} if below else {}),
+                        # Only when the text names a power unit (#957); a
+                        # rule without it compares in the sensor's own unit.
+                        **(
+                            {"threshold_unit": power_unit}
+                            if _has_power_energy_signal(sensor_id)
+                            and not _is_cumulative_energy_sensor(sensor_id)
+                            and limit is not None
+                            and not below
+                            and (power_unit := _threshold_power_unit(text))
+                            else {}
+                        ),
                     },
-                    severity="low",
+                    severity=severity,
                     confidence=float(candidate.get("confidence_hint", 0.7)),
                     is_sensitive=False,
-                    suggested_actions=["check_appliance"],
+                    suggested_actions=suggested_actions,
                 )
             )
         # No numeric threshold — fall back to a statistical detector.
@@ -1068,6 +1333,7 @@ def explain_normalize_candidate(  # noqa: C901, PLR0911, PLR0912, PLR0915
         if (
             _is_cyclical_load(sensor_id)
             or _has_diurnal_env_signal(text, sensor_id)
+            or sensor_id in diurnal_class_ids
             or _contains_any(text, ("time_of_day", "time-of-day", "time of day"))
         ):
             default_rule_id = f"sensor_tod_{sensor_id.replace('.', '_')}"
@@ -1145,6 +1411,7 @@ def _is_away_motion_candidate(  # noqa: PLR0913
     presence: str,
     text: str,
     slug_text: str,
+    inactive: bool,
 ) -> bool:
     """
     Shared guard set for the two away-motion templates (issues #516/#518).
@@ -1165,6 +1432,7 @@ def _is_away_motion_candidate(  # noqa: PLR0913
         and not battery_sensor_ids
         and presence == "away"
         and _contains_any(text, ("motion", "vmd"))
+        and not inactive
         and not _ALARM_TEXT_PATTERN.search(text)
         and not _contains_any(text, ("unavailable", "offline", "unreachable"))
         and not _has_low_battery_signal(text, slug_text)
@@ -1366,11 +1634,17 @@ def _find_entity_ids(evidence_paths: list[str], domain: str) -> list[str]:
     return sorted(set(ids))
 
 
-def _find_entry_entity_ids(evidence_paths: list[str]) -> list[str]:
+def _find_entry_entity_ids(
+    evidence_paths: list[str], motion_class_ids: frozenset[str] = frozenset()
+) -> list[str]:
     ids: list[str] = []
     for path in evidence_paths:
         entity_id = _extract_entity_id_from_evidence_path(path)
-        if entity_id is None:
+        if entity_id is None or _is_motion_sensor_id(entity_id, motion_class_ids):
+            # A device named after the door it watches (an Axis camera called
+            # "playroomdoor") lends "door" to its motion sensor, which would
+            # otherwise read as a door contact and fire "open" on every motion
+            # event (issue #1136). Same name test as the discovery semantic key.
             continue
         if "." not in entity_id:
             # Object ID without domain — check for entry keywords and accept
@@ -1386,7 +1660,57 @@ def _find_entry_entity_ids(evidence_paths: list[str]) -> list[str]:
     return sorted(set(ids))
 
 
-def _find_text_entry_entity_ids(evidence_paths: list[str], text: str) -> list[str]:
+def _is_motion_sensor_id(
+    entity_id: str, motion_class_ids: frozenset[str] = frozenset()
+) -> bool:
+    """
+    Return True for a motion-named binary_sensor or domainless ID.
+
+    Covers are never motion sensors, and the Motion Blinds integration names
+    real blinds and garage doors cover.motionblinds_* (issue #1136 review).
+    A binary sensor Home Assistant reports as motion counts whatever its
+    name (issue #961).
+    """
+    if "." in entity_id and not entity_id.startswith("binary_sensor."):
+        return False
+    return "motion" in entity_id or "vmd" in entity_id or entity_id in motion_class_ids
+
+
+def _is_motion_subject_id(
+    entity_id: str, motion_class_ids: frozenset[str] = frozenset()
+) -> bool:
+    """
+    Return True for evidence that counts as a motion subject.
+
+    Wider than ``_is_motion_sensor_id``: a ``sensor.*_last_motion`` or
+    ``event.*_motion`` entity still makes a motion proposal. Only covers are
+    left out, because the Motion Blinds integration names real blinds and
+    garage doors ``cover.motionblinds_*`` (issue #1176 review).
+    """
+    if entity_id.startswith("cover."):
+        return False
+    return "motion" in entity_id or "vmd" in entity_id or entity_id in motion_class_ids
+
+
+def _find_motion_named_entry_ids(
+    evidence_paths: list[str], motion_class_ids: frozenset[str] = frozenset()
+) -> list[str]:
+    """Motion-sensor evidence IDs that carry an entry token (issue #1136)."""
+    ids: list[str] = []
+    for path in evidence_paths:
+        entity_id = _extract_entity_id_from_evidence_path(path)
+        if entity_id is None or not _is_motion_sensor_id(entity_id, motion_class_ids):
+            continue
+        if any(key in entity_id for key in _ENTRY_ID_TOKENS):
+            ids.append(entity_id)
+    return sorted(set(ids))
+
+
+def _find_text_entry_entity_ids(
+    evidence_paths: list[str],
+    text: str,
+    motion_class_ids: frozenset[str] = frozenset(),
+) -> list[str]:
     """
     Fallback entry detection for entity IDs without English entry keywords.
 
@@ -1410,22 +1734,30 @@ def _find_text_entry_entity_ids(evidence_paths: list[str], text: str) -> list[st
             continue
         if any(token in entity_id for token in _NON_ENTRY_ID_TOKENS):
             continue
+        if entity_id in motion_class_ids:
+            # A motion sensor by device class is no door or window, however
+            # the prose words it (issue #961).
+            continue
         ids.append(entity_id)
     return sorted(set(ids))
 
 
-def _find_motion_entity_ids(evidence_paths: list[str]) -> list[str]:
+def _find_motion_entity_ids(
+    evidence_paths: list[str], motion_class_ids: frozenset[str] = frozenset()
+) -> list[str]:
     ids: list[str] = []
     for path in evidence_paths:
         entity_id = _extract_entity_id_from_evidence_path(path)
         if entity_id is None:
             continue
-        if "motion" in entity_id or "vmd" in entity_id:
+        if _is_motion_subject_id(entity_id, motion_class_ids):
             ids.append(entity_id)
     return sorted(set(ids))
 
 
-def _find_text_motion_entity_ids(text: str) -> list[str]:
+def _find_text_motion_entity_ids(
+    text: str, motion_class_ids: frozenset[str] = frozenset()
+) -> list[str]:
     """
     Fallback motion detection for candidates without resolvable evidence IDs.
 
@@ -1444,7 +1776,7 @@ def _find_text_motion_entity_ids(text: str) -> list[str]:
         entity_id = match.group(1)
         if not entity_id.startswith("binary_sensor."):
             continue
-        if "motion" in entity_id or "vmd" in entity_id:
+        if "motion" in entity_id or "vmd" in entity_id or entity_id in motion_class_ids:
             ids.append(entity_id)
     return sorted(set(ids))
 
@@ -1534,6 +1866,16 @@ def _find_text_battery_sensor_entity_ids(evidence_paths: list[str]) -> list[str]
 # review, reproduced).
 _LOW_BATTERY_QUALIFIERS = ("low", "below", "under", "weak")
 _SLUG_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _low_battery_route_applies(
+    text: str, slug_text: str, battery_sensor_ids: list[str]
+) -> bool:
+    """Return True when the generic low-battery route takes the candidate."""
+    return bool(battery_sensor_ids) and (
+        _contains_any(text, ("battery", "low", "below"))
+        or _has_low_battery_signal(text, slug_text)
+    )
 
 
 def _has_low_battery_signal(text: str, slug_text: str) -> bool:
@@ -1736,57 +2078,15 @@ def _entry_kind(entry_ids: list[str], text: str = "") -> str:
     return "entry"
 
 
-def _find_camera_id(  # noqa: PLR0911
-    evidence_paths: list[str], candidate: dict[str, Any]
-) -> str | None:
-    for path in evidence_paths:
-        if path.startswith("camera_activity[entity_id="):
-            token = path.split("camera_activity[entity_id=", 1)[1].split("]", 1)[0]
-            return token.strip(_EVIDENCE_QUOTE_CHARS) or None
-        if path.startswith("camera_activity[camera_entity_id="):
-            token = path.split("camera_activity[camera_entity_id=", 1)[1].split("]", 1)[
-                0
-            ]
-            return token.strip(_EVIDENCE_QUOTE_CHARS) or None
-        if path.startswith("entities[entity_id="):
-            token = path.split("entities[entity_id=", 1)[1].split("]", 1)[0]
-            token = token.strip(_EVIDENCE_QUOTE_CHARS)
-            if token.startswith("camera."):
-                return token
-    candidate_id = candidate.get("candidate_id")
-    if not isinstance(candidate_id, str):
-        return None
-    normalized = re.sub(r"[^a-z0-9_]+", "_", candidate_id.lower())
-    tokens = [token for token in normalized.split("_") if token]
-    try:
-        camera_idx = tokens.index("camera")
-    except ValueError:
-        return None
-    suffix = tokens[camera_idx + 1 :]
-    stopwords = {
-        "home",
-        "away",
-        "while",
-        "when",
-        "day",
-        "night",
-        "during",
-        "outside",
-        "inside",
-        "unknown",
-        "person",
-        "people",
-        "and",
-        "motion",
-    }
-    object_candidates = [
-        token
-        for token in suffix
-        if token and token not in stopwords and len(token) >= _MIN_CAMERA_TOKEN_LEN
-    ]
-    if not object_candidates:
-        return None
-    return f"camera.{object_candidates[-1]}"
+def _find_camera_id(evidence_paths: list[str]) -> str | None:
+    """
+    Return the first camera the evidence cites, or None.
+
+    Nothing is inferred from the candidate ID: its words named cameras that
+    do not exist (issue #1220), and a rule on one never fires.
+    """
+    camera_ids = camera_evidence_entity_ids(evidence_paths)
+    return camera_ids[0] if camera_ids else None
 
 
 def _extract_threshold_hours(
@@ -1802,14 +2102,34 @@ def _extract_threshold_hours(
 
 
 def _extract_threshold_numeric(text: str) -> float | None:
+    """Return the high-side threshold in *text*; it must be above zero."""
     match = _NUMERIC_THRESHOLD_PATTERN.search(text)
-    if not match:
+    value = _threshold_value(match.group(1)) if match else None
+    return value if value is not None and value > 0 else None
+
+
+def _threshold_power_unit(text: str) -> str | None:
+    """Return the power unit written after the high-side threshold, if any."""
+    match = _NUMERIC_THRESHOLD_PATTERN.search(text)
+    if match is None:
         return None
-    raw = match.group(1)
+    unit = _THRESHOLD_POWER_UNIT_PATTERN.match(text, match.end())
+    if unit is None:
+        return None
+    word = unit.group(1)
+    for prefix, canonical in _THRESHOLD_POWER_UNITS.items():
+        if word.startswith(prefix):
+            return canonical
+    return None
+
+
+def _threshold_value(raw: str) -> float | None:
+    """Return the number in *raw* as a pattern's number group captured it."""
+    raw = re.sub("[\u2212\u2013\u2011]", "-", raw)
     # Comma role is decided by the pattern's disjoint arms: 3-digit groups
     # are English thousands ("1,000" -> 1000), a 1-2-digit tail is a locale
     # decimal ("20,5" -> 20.5).
-    if re.fullmatch(r"\d{1,3}(?:,\d{3})+", raw):
+    if re.fullmatch(r"-?\d{1,3}(?:,\d{3})+", raw):
         raw = raw.replace(",", "")
     else:
         raw = raw.replace(",", ".")
@@ -1817,7 +2137,70 @@ def _extract_threshold_numeric(text: str) -> float | None:
         value = float(raw)
     except ValueError:
         return None
-    return value if value > 0 else None
+    return value if math.isfinite(value) else None
+
+
+def _low_threshold_value(text: str) -> float | None:
+    """Return the first low-side threshold in *text* that is an alert limit."""
+    for match in _LOW_THRESHOLD_PATTERN.finditer(text):
+        before = text[max(0, match.start() - _LOW_SIDE_LOOKBACK) : match.start()]
+        if _LOW_SIDE_NORMAL_PATTERN.search(before):
+            continue
+        value = _threshold_value(match.group(1))
+        if value is not None:
+            return value
+    return None
+
+
+def _extract_threshold(text: str, *, low_side: bool) -> tuple[float, bool] | None:
+    """
+    Return (threshold, below) for the numeric threshold in *text*.
+
+    ``below`` is True for the low side ("drops below 3"): the rule then
+    fires under the threshold, not over it (#958). A rule holds one
+    threshold, so a high-side number wins when the text names both sides, as
+    it did before the low side was read at all. ``low_side`` is False for a
+    power or energy candidate: "power below 5 W" describes an idle appliance,
+    which stays a statistical rule.
+    """
+    high_value = _extract_threshold_numeric(text)
+    if high_value is not None:
+        return (high_value, False)
+    if not low_side:
+        return None
+    low_value = _low_threshold_value(text)
+    return None if low_value is None else (low_value, True)
+
+
+# Alarm modes made for an empty home: with nobody home they are the intended
+# state, never a mismatch (issue #1251), as armed_home with someone home is.
+ALARM_AWAY_ARMED_STATES: frozenset[str] = frozenset({"armed_away", "armed_vacation"})
+_ALARM_ARM_AWAY = "alarm_control_panel.alarm_arm_away"
+_ALARM_ARM_HOME = "alarm_control_panel.alarm_arm_home"
+
+
+def alarm_mismatch_suggested_actions(
+    alarm_state: object, expected_presence: object
+) -> list[str]:
+    """
+    Return the remediation for an alarm_state_mismatch rule (issue #1251).
+
+    The action follows the mismatch, never the stored rule: rules approved
+    before #1251 all carry alarm_disarm, which told users to disarm an empty
+    home, or to disarm an alarm that was already off. Nothing here disarms.
+
+    Only two mismatches get an action: an empty home left disarmed is offered
+    away mode, and an occupied home armed for an empty one is offered home
+    mode. Home or night mode while nobody is home gets none: households arm
+    that way on purpose (pets), and Execute arming away there would set the
+    alarm off. A disarmed alarm with someone home, the usual daytime state,
+    gets none either: arming around people moving through doors trips it.
+    """
+    if expected_presence == "away" and alarm_state == "disarmed":
+        return [_ALARM_ARM_AWAY]
+    if expected_presence == "home" and alarm_state in ALARM_AWAY_ARMED_STATES:
+        return [_ALARM_ARM_HOME]
+    return []
 
 
 def _extract_alarm_state(text: str) -> str | None:
@@ -1825,6 +2208,57 @@ def _extract_alarm_state(text: str) -> str | None:
         if state in text:
             return state
     return None
+
+
+def _lock_clauses(text: str) -> list[str]:
+    """
+    Return the clauses of *text* about a lock first, then the whole text.
+
+    A time in a clause about the lock is read before one elsewhere; "Lock
+    left unlocked. Alert after 4 hours." still has its time (#1170 review).
+    """
+    return [
+        *(c for c in re.split(r"[.;!?\n]+(?:\s|$)", text) if "lock" in c),
+        text,
+    ]
+
+
+def _has_lock_duration_signal(text: str) -> bool:
+    """Return True when *text* gives a lock's unlocked time (#1170)."""
+    return any(
+        _LOCK_DURATION_AMOUNT_PATTERN.search(clause)
+        or _LOCK_DURATION_PHRASE_PATTERN.search(clause)
+        or _QUALITATIVE_HOURS_PATTERN.search(clause)
+        or any(pattern.search(clause) for pattern, _ in _LOCK_DURATION_WORDS)
+        for clause in _lock_clauses(text)
+    )
+
+
+def _extract_lock_duration_hours(text: str) -> float:
+    """
+    Return the first unlocked time in *text*, in hours.
+
+    Minutes and days are read, and "an hour" or "half an hour". Zero is kept
+    (an alert as soon as it is unlocked); a time past the longest one read
+    gives the default.
+    """
+    for clause in _lock_clauses(text):
+        found: list[tuple[int, float]] = [
+            (
+                match.start(),
+                float(match.group(1)) * _HOURS_PER_UNIT[match.group(2)[0]],
+            )
+            for match in _LOCK_DURATION_AMOUNT_PATTERN.finditer(clause)
+        ]
+        found += [
+            (match.start(), hours)
+            for pattern, hours in _LOCK_DURATION_WORDS
+            if (match := pattern.search(clause))
+        ]
+        for _, hours in sorted(found):
+            if math.isfinite(hours) and 0 <= hours <= _MAX_LOCK_DURATION_HOURS:
+                return hours
+    return _DEFAULT_DURATION_HOURS
 
 
 def _has_duration_signal(text: str) -> bool:
@@ -1844,6 +2278,29 @@ def _has_staleness_signal(text: str) -> bool:
 
 def _has_multiple_signal(text: str) -> bool:
     return _contains_any(text, _MULTIPLE_TERMS)
+
+
+def _threshold_rule_urgency(
+    sensor_id: str,
+    device_class: str | None,
+    text: str,
+    *,
+    environmental: bool,
+    below: bool,
+) -> tuple[str, list[str]]:
+    """
+    Return a threshold rule's severity and suggested actions (#1157).
+
+    A power rule keeps what every threshold rule had: low, check the
+    appliance. An environmental rule asks to check the space, not a device.
+    A low-side temperature rule is a freeze warning and is medium, so quiet
+    hours, which hold back low alerts overnight, do not hold it back.
+    """
+    if not environmental:
+        return "low", ["check_appliance"]
+    kind = threshold_sensor_kind(sensor_id, device_class, text)
+    severity = "medium" if below and kind == "temperature" else "low"
+    return severity, ["check_environment"]
 
 
 def _has_power_energy_signal(text: str) -> bool:
@@ -1874,7 +2331,9 @@ def _has_diurnal_env_signal(text: str, entity_id: str) -> bool:
 
 
 def _environmental_statistical_signal(
-    text: str, non_battery_sensor_ids: list[str]
+    text: str,
+    non_battery_sensor_ids: list[str],
+    env_class_ids: frozenset[str] = frozenset(),
 ) -> bool:
     """
     Environmental arm of the statistical-branch guard (issue #541).
@@ -1897,8 +2356,11 @@ def _environmental_statistical_signal(
     dotted_ids = [s for s in non_battery_sensor_ids if s.startswith("sensor.")]
     if not dotted_ids or _has_staleness_signal(text):
         return False
+    # A sensor Home Assistant reports as environmental counts whatever its
+    # name and whatever language the prose is in (issue #962).
     return _has_environmental_signal(text) or any(
-        _has_environmental_signal(entity_id) for entity_id in dotted_ids
+        _has_environmental_signal(entity_id) or entity_id in env_class_ids
+        for entity_id in dotted_ids
     )
 
 
@@ -1971,7 +2433,7 @@ def _normalize_network_candidate(  # noqa: PLR0911
     confidence = float(candidate.get("confidence_hint", 0.7))
     if client_keys:
         key = client_keys[0]
-        direction = network_client_direction(str(candidate.get("pattern", "")), text)
+        direction = network_client_direction(candidate_pattern_prose(candidate), text)
         if direction is None:
             return NormalizationResult(
                 normalized=None,

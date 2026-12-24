@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
@@ -17,6 +17,9 @@ from custom_components.home_generative_agent.const import (
     SNOOZE_PERMANENT,
 )
 from custom_components.home_generative_agent.core.stop_latch import StopLatch
+from custom_components.home_generative_agent.sentinel.models import (
+    SWITCHED_ON_AGAIN_EVIDENCE_KEY,
+)
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -55,11 +58,27 @@ SUPPRESSION_REASON_USER_SNOOZE_PERMANENT = "user_snooze_permanent"
 # records also carry "policy_blocked", from an execution policy path that no
 # longer exists (#789); the audit store still reads it.
 SUPPRESSION_REASON_TRIAGE_SUPPRESSED = "triage_suppressed"
+# Finding types that name several devices in one alert, each of which may be
+# new: the entity cooldown holds one only while it holds all of them, and the
+# type cooldown does not apply, since the rule makes one alert per area and
+# a type cooldown would space the areas out (#789).
+_ANY_NEW_ENTITY_TYPES = frozenset({"plug_on_while_away"})
+# A device of such a finding switched on again since an alert about it went
+# out (a plug turned off and on while everyone is away) is held by the entity
+# cooldown, capped at this: it is a new event, not the standing one already
+# told (#789). A False Alarm lengthens it as it lengthens the cooldown.
+REOCCURRED_ENTITY_COOLDOWN = timedelta(minutes=30)
 # Autonomy level 0 (passive): found and audited, never notified (#783).
 SUPPRESSION_REASON_AUTONOMY_PASSIVE = "autonomy_passive"
 # The notifier dropped the push as a repeat of the same anomaly within its own
 # cooldown, so this finding did not reach the user (the earlier push did).
 SUPPRESSION_REASON_NOTIFIER_DUPLICATE = "notifier_duplicate"
+# An automatic action ran and its alert has not gone out yet: the record is
+# written at once, and given its final reason when the alert is sent (#789).
+SUPPRESSION_REASON_ACTION_BEFORE_NOTICE = "action_before_notice"
+# A finding whose action was due, and whose condition had ended by the time
+# the action was to run: neither run nor sent, and left for the next run.
+SUPPRESSION_REASON_NO_LONGER_DUE = "no_longer_due"
 PENDING_PROMPT_DEFAULT_TTL = timedelta(hours=4)
 
 # Finding types considered presence-sensitive.  These are suppressed when a
@@ -129,6 +148,17 @@ class SuppressionState:
     # an alert waiting on a rule that stopped is visible (#802). Optional and
     # additive, like the above.
     owed_rule_idle: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Anomaly id -> the pending-prompt time a False Alarm press wrote (#1084).
+    # The hold is a dismissal only while pending_prompts still holds that same
+    # time: a new push, an answer or expiry replaces or removes it. Optional
+    # and additive, like the above.
+    dismissed_prompts: dict[str, str] = field(default_factory=dict)
+    # Automatic actions stopped by lowering the autonomy level under 2 while
+    # the configured level allows them (#789): {"at": ISO time, "base": the
+    # configured level then}. Empty when not stopped. Kept here so the stop
+    # outlives the override's duration and a restart. Optional and additive,
+    # like the above.
+    actions_stopped: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SuppressionState:
@@ -159,6 +189,11 @@ class SuppressionState:
                 for kind, idle in _mapping(data.get("owed_rule_idle")).items()
                 if isinstance(idle, dict)
             },
+            dismissed_prompts={
+                str(anomaly_id): str(at)
+                for anomaly_id, at in _mapping(data.get("dismissed_prompts")).items()
+            },
+            actions_stopped=dict(_mapping(data.get("actions_stopped"))),
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -180,6 +215,8 @@ class SuppressionState:
             "owed_rule_idle": {
                 kind: dict(idle) for kind, idle in self.owed_rule_idle.items()
             },
+            "dismissed_prompts": dict(self.dismissed_prompts),
+            "actions_stopped": dict(self.actions_stopped),
         }
 
 
@@ -301,6 +338,7 @@ def _check_pending_prompt(
     now: datetime,
     *,
     pending_prompt_ttl: timedelta,
+    cooldown_entity: timedelta,
 ) -> SuppressionDecision | None:
     """
     Return a suppression decision for a pending prompt, if still active.
@@ -309,6 +347,30 @@ def _check_pending_prompt(
     """
     pending_prompt_last_seen = state.pending_prompts.get(finding.anomaly_id)
     if pending_prompt_last_seen is None:
+        return None
+    if (
+        finding.type in _ANY_NEW_ENTITY_TYPES
+        and finding.anomaly_id not in state.dismissed_prompts
+        and any(
+            _switched_on_again(finding, entity_id)
+            # Past its own cooldown: another plug of the alert whose cooldown
+            # ended must not carry one still held past the prompt.
+            and _entity_cooldown_any(
+                state,
+                replace(finding, triggering_entities=[entity_id]),
+                now,
+                min(cooldown_entity, REOCCURRED_ENTITY_COOLDOWN),
+                False,  # noqa: FBT003
+            )
+            is None
+            for entity_id in finding.triggering_entities
+        )
+    ):
+        # A plug switched on again since its alert is a new event under the
+        # same anomaly id (the same plugs, the same trip): the prompt about
+        # the last one does not hold it once its entity cooldown has ended. A
+        # False Alarm press still holds it for the prompt's whole duration
+        # (#789).
         return None
 
     parsed_last_seen = _parse_dt(pending_prompt_last_seen)
@@ -339,7 +401,9 @@ def purge_expired_prompts(
     """
     Remove expired pending prompts in-place.
 
-    Returns the number of entries removed (0 when nothing was purged).
+    Also drops False Alarm marks whose prompt is gone or was replaced (see
+    ``prompt_is_dismissal``); a mark left until the next save is inert.
+    Returns the number of pending prompts removed (0 when nothing was purged).
     """
     expired: list[str] = []
     for anomaly_id, last_seen_iso in state.pending_prompts.items():
@@ -353,6 +417,12 @@ def purge_expired_prompts(
 
     for anomaly_id in expired:
         del state.pending_prompts[anomaly_id]
+    for anomaly_id in [
+        anomaly_id
+        for anomaly_id in state.dismissed_prompts
+        if not prompt_is_dismissal(state, anomaly_id)
+    ]:
+        del state.dismissed_prompts[anomaly_id]
     return len(expired)
 
 
@@ -495,6 +565,7 @@ def should_suppress(  # noqa: PLR0911, PLR0913
         finding,
         now,
         pending_prompt_ttl=pending_prompt_ttl,
+        cooldown_entity=cooldown_entity,
     )
     if pending_prompt_decision is not None:
         return pending_prompt_decision
@@ -533,7 +604,11 @@ def should_suppress(  # noqa: PLR0911, PLR0913
 
     # 5. Type cooldown
     last_type = _parse_dt(state.last_by_type.get(finding.type))
-    if last_type is not None and now - last_type < cooldown_type:
+    if (
+        last_type is not None
+        and now - last_type < cooldown_type
+        and finding.type not in _ANY_NEW_ENTITY_TYPES
+    ):
         return SuppressionDecision(
             suppress=True,
             reason_code=SUPPRESSION_REASON_TYPE_COOLDOWN,
@@ -562,6 +637,42 @@ def _check_entity_cooldown(
     cooldown_entity: timedelta,
     *,
     learned_only: bool = False,
+) -> SuppressionDecision | None:
+    if finding.type in _ANY_NEW_ENTITY_TYPES:
+        # One alert names several devices: it is held only while every one of
+        # them is, so a plug that comes on later is told (#789).
+        decisions = [
+            _entity_cooldown_any(
+                state,
+                replace(finding, triggering_entities=[entity_id]),
+                now,
+                (
+                    min(cooldown_entity, REOCCURRED_ENTITY_COOLDOWN)
+                    if _switched_on_again(finding, entity_id)
+                    else cooldown_entity
+                ),
+                learned_only,
+            )
+            for entity_id in finding.triggering_entities
+        ]
+        if decisions and all(decisions):
+            return decisions[0]
+        return None
+    return _entity_cooldown_any(state, finding, now, cooldown_entity, learned_only)
+
+
+def _switched_on_again(finding: AnomalyFinding, entity_id: str) -> bool:
+    """Return True for a device the finding names as switched on again (#789)."""
+    switched = finding.evidence.get(SWITCHED_ON_AGAIN_EVIDENCE_KEY)
+    return isinstance(switched, dict) and entity_id in switched
+
+
+def _entity_cooldown_any(
+    state: SuppressionState,
+    finding: AnomalyFinding,
+    now: datetime,
+    cooldown_entity: timedelta,
+    learned_only: bool,  # noqa: FBT001
 ) -> SuppressionDecision | None:
     for entity_id in finding.triggering_entities:
         multiplier = min(
@@ -682,6 +793,47 @@ def register_prompt(
 def resolve_prompt(state: SuppressionState, anomaly_id: str) -> None:
     """Resolve an active prompt once user responds."""
     state.pending_prompts.pop(anomaly_id, None)
+    state.dismissed_prompts.pop(anomaly_id, None)
+
+
+def renew_prompt(state: SuppressionState, anomaly_id: str, now: datetime) -> None:
+    """
+    Restart the pending-prompt hold for *anomaly_id* from *now*.
+
+    For a False Alarm press (#1084): the alert stays quiet for the whole
+    pending-prompt TTL after the press, as long as an unanswered alert does,
+    instead of coming back when the shorter cooldowns end. The hold is marked
+    as a dismissal, so a grouped push does not name the alert as a reminder
+    while it runs (see ``prompt_is_dismissal``).
+    """
+    iso = dt_util.as_utc(now).isoformat()
+    state.pending_prompts[anomaly_id] = iso
+    state.dismissed_prompts[anomaly_id] = iso
+
+
+def prompt_is_live(
+    state: SuppressionState,
+    anomaly_id: str,
+    now: datetime,
+    *,
+    pending_prompt_ttl: timedelta,
+) -> bool:
+    """
+    Return True while *anomaly_id*'s pending prompt still holds it.
+
+    The engine purges an expired prompt only on its next run, so a prompt
+    still stored may already have ended.
+    """
+    last_seen = _parse_dt(state.pending_prompts.get(anomaly_id))
+    return last_seen is not None and not _is_pending_prompt_expired(
+        last_seen, now, pending_prompt_ttl=pending_prompt_ttl
+    )
+
+
+def prompt_is_dismissal(state: SuppressionState, anomaly_id: str) -> bool:
+    """Return True when *anomaly_id*'s pending prompt is a False Alarm hold."""
+    at = state.dismissed_prompts.get(anomaly_id)
+    return at is not None and state.pending_prompts.get(anomaly_id) == at
 
 
 def register_snooze(
@@ -778,7 +930,18 @@ class SuppressionManager:
         self._store = Store(hass, STORE_VERSION, STORE_KEY)
         self._state = SuppressionState()
         self._read_only = False
+        self._load_failed = False
         self._latch = StopLatch("Sentinel")
+
+    @property
+    def load_failed(self) -> bool:
+        """
+        Return True when the stored state could not be read at load.
+
+        What was stored is then unknown, a stop of automatic actions
+        included, and the next save replaces it (#789).
+        """
+        return self._load_failed
 
     @property
     def state(self) -> SuppressionState:
@@ -801,6 +964,8 @@ class SuppressionManager:
         try:
             data = await self._store.async_load()
         except (HomeAssistantError, OSError, ValueError):
+            LOGGER.warning("Sentinel suppression state could not be read.")
+            self._load_failed = True
             return
         if not isinstance(data, dict):
             return
@@ -834,14 +999,15 @@ class SuppressionManager:
             self._latch = latch
         self._latch.close()
 
-    async def async_save(self) -> None:
-        """Persist suppression state to storage."""
+    async def async_save(self) -> bool:
+        """Persist suppression state to storage; return True when it was written."""
         if self._latch.refuses("suppression state save"):
-            return
+            return False
         if self._read_only:
             LOGGER.debug("Suppression state is read-only; skipping save.")
-            return
+            return False
         try:
             await self._store.async_save(self._state.as_dict())
         except (HomeAssistantError, OSError, ValueError):
-            return
+            return False
+        return True

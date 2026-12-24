@@ -16,6 +16,7 @@ from pytest_homeassistant.common import MockConfigEntry
 import custom_components.home_generative_agent as hga_component
 from custom_components.home_generative_agent.const import (
     CONF_ANTHROPIC_API_KEY,
+    CONF_ANTHROPIC_VLM,
     CONF_CHAT_MODEL_PROVIDER,
     CONF_CHAT_MODEL_TOP_P,
     CONF_EMBEDDING_MODEL_PROVIDER,
@@ -23,12 +24,14 @@ from custom_components.home_generative_agent.const import (
     CONF_FACE_RECOGNITION,
     CONF_FEATURE_MODEL_TEMPERATURE,
     CONF_GEMINI_API_KEY,
+    CONF_GEMINI_CHAT_MODEL,
     CONF_NOTIFY_SERVICE,
     CONF_OLLAMA_CHAT_CONTEXT_SIZE,
     CONF_OLLAMA_CHAT_KEEPALIVE,
     CONF_OLLAMA_CHAT_MODEL,
     CONF_OLLAMA_EMBEDDING_MODEL,
     CONF_OLLAMA_EMBEDDING_URL,
+    CONF_OLLAMA_SENTINEL_MODEL,
     CONF_OLLAMA_SUMMARIZATION_CONTEXT_SIZE,
     CONF_OLLAMA_SUMMARIZATION_MODEL,
     CONF_OLLAMA_URL,
@@ -56,7 +59,9 @@ from custom_components.home_generative_agent.const import (
     CONF_VLM_PROVIDER,
     CONF_VLM_TOP_P,
     DOMAIN,
+    FORMER_OLLAMA_MODELS,
     GEMINI_3_RECOMMENDED_TEMPERATURE,
+    OLLAMA_CATEGORY_URL_KEYS,
     RECOMMENDED_GEMINI_CHAT_MODEL,
     RECOMMENDED_OLLAMA_CHAT_MODEL,
     RECOMMENDED_OLLAMA_CONTEXT_SIZE,
@@ -343,6 +348,10 @@ def _patch_setup_dependencies(
         data.captured_embedding_kwargs.update(kwargs)
         return real_fallback_embeddings(chain, *args, **kwargs)
 
+    # The options below stand in for saved settings the bare entry lacks.
+    monkeypatch.setattr(
+        hga_component, "unnamed_ollama_categories", lambda _entry: set()
+    )
     monkeypatch.setattr(hga_component, "_register_services", lambda *_args: None)
     monkeypatch.setattr(
         hga_component, "_ensure_default_feature_subentries", lambda *_args: None
@@ -377,7 +386,9 @@ def _patch_setup_dependencies(
     monkeypatch.setattr(hga_component, "openai_compatible_healthy", _unhealthy)
     monkeypatch.setattr(hga_component, "anthropic_healthy", _unhealthy)
     monkeypatch.setattr(
-        hga_component, "ChatOpenAI", lambda *_args, **_kwargs: FakeRunnable("openai")
+        hga_component,
+        "CompatibleChatOpenAI",
+        lambda *_args, **_kwargs: FakeRunnable("openai"),
     )
     monkeypatch.setattr(
         hga_component,
@@ -1294,8 +1305,18 @@ async def test_model_fallback_notification_strips_role_prefixes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved_chat_model", "sent_chat_model"),
+    [
+        (None, RECOMMENDED_GEMINI_CHAT_MODEL),
+        ("gemini-2.5-flash", "gemini-3.5-flash-lite"),
+    ],
+)
 async def test_setup_gemini3_chat_binds_recommended_temperature(
-    hass: Any, monkeypatch: pytest.MonkeyPatch
+    hass: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    saved_chat_model: str | None,
+    sent_chat_model: str,
 ) -> None:
     """
     A Gemini 3 chat primary on the default temperature binds 1.0, top_p unset.
@@ -1304,6 +1325,10 @@ async def test_setup_gemini3_chat_binds_recommended_temperature(
     temperature explicitly, so without the setup-time rebind every default
     install would send 0.2 - which Google advises against for Gemini 3. The
     fallback leg exercises _configured_cloud_model for a second Gemini entry.
+
+    A deprecated ID Google answers with a Gemini 3 model (#1109) is sent as
+    that model, primary and fallback alike, so the client library applies
+    Gemini 3 handling too.
     """
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
@@ -1331,6 +1356,8 @@ async def test_setup_gemini3_chat_binds_recommended_temperature(
     data.options[CONF_GEMINI_API_KEY] = "gm-test"
     # CONF_GEMINI_CHAT_MODEL left unset -> RECOMMENDED_GEMINI_CHAT_MODEL,
     # the Gemini 3 default every fresh install gets.
+    if saved_chat_model is not None:
+        data.options[CONF_GEMINI_CHAT_MODEL] = saved_chat_model
     data.fallback_chains["chat"] = [gemini_primary, gemini_fallback]
     _patch_setup_dependencies(hass, monkeypatch, data)
 
@@ -1357,13 +1384,15 @@ async def test_setup_gemini3_chat_binds_recommended_temperature(
 
     primary = cast("FakeConfiguredModel", chat_model.chain[0][0])
     primary_config = primary.config["configurable"]
-    assert primary_config["model"] == RECOMMENDED_GEMINI_CHAT_MODEL
+    assert primary_config["model"] == sent_chat_model
     assert primary_config["temperature"] == GEMINI_3_RECOMMENDED_TEMPERATURE
     assert primary_config["top_p"] is None
 
     fallback = cast("FakeConfiguredModel", chat_model.chain[1][0])
     fallback_config = fallback.config["configurable"]
-    assert fallback_config["model"] == "gemini-3.5-flash"
+    # Saved as the deprecated gemini-3.5-flash, which Google answers with
+    # gemini-3.6-flash.
+    assert fallback_config["model"] == "gemini-3.6-flash"
     assert fallback_config["temperature"] == GEMINI_3_RECOMMENDED_TEMPERATURE
     assert fallback_config["top_p"] is None
 
@@ -1401,6 +1430,73 @@ def _patch_anthropic_provider(
     )
     monkeypatch.setattr(hga_component, "async_prime_async_client", prime)
     return fake
+
+
+@pytest.mark.asyncio
+async def test_claude_haiku_5_5_off_chat_feature_calls_do_not_think(
+    hass: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Vision and summary calls on Haiku 5.5 send thinking off (#1109).
+
+    Claude 5 thinks when nothing is sent; these calls never asked for it on
+    Claude 4. Covers a primary and a fallback member. Chat is left to the
+    user's thinking setting.
+    """
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    data = _anthropic_primary_setup_data()
+    anthropic_provider = data.providers["anthropic1"]
+    anthropic_provider.capabilities.update({"vlm", "summarization"})
+    anthropic_provider.data["settings"]["summarization_model"] = "claude-haiku-5-5"
+    data.options[CONF_CHAT_MODEL_PROVIDER] = "openai"
+    data.options[CONF_VLM_PROVIDER] = "anthropic"
+    data.options[CONF_ANTHROPIC_VLM] = "claude-haiku-5-5"
+    data.fallback_chains["chat"] = [data.providers["openai1"], anthropic_provider]
+    data.fallback_chains["vlm"] = [anthropic_provider, data.providers["ollama1"]]
+    data.fallback_chains["summarization"] = [
+        data.providers["openai1"],
+        anthropic_provider,
+    ]
+    _patch_setup_dependencies(hass, monkeypatch, data)
+    _patch_anthropic_provider(monkeypatch, AsyncMock())
+
+    assert await cast("Any", hga_component).async_setup_entry(hass, entry) is True
+
+    runtime = entry.runtime_data
+    vlm_primary = _configurable(runtime.vision_model, 0)
+    assert vlm_primary["model"] == "claude-haiku-5-5"
+    assert vlm_primary["thinking"] == {"type": "disabled"}
+    summary_fallback = _configurable(runtime.summarization_model, 1)
+    assert summary_fallback["model"] == "claude-haiku-5-5"
+    assert summary_fallback["thinking"] == {"type": "disabled"}
+    assert "thinking" not in _configurable(runtime.chat_model, 1)
+
+
+@pytest.mark.asyncio
+async def test_claude_sonnet_5_6_off_chat_feature_calls_think_least(
+    hass: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sonnet 5.6 refuses thinking off; vision asks for the lowest effort."""
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    data = _anthropic_primary_setup_data()
+    anthropic_provider = data.providers["anthropic1"]
+    anthropic_provider.capabilities.add("vlm")
+    data.options[CONF_CHAT_MODEL_PROVIDER] = "openai"
+    data.options[CONF_VLM_PROVIDER] = "anthropic"
+    data.options[CONF_ANTHROPIC_VLM] = "claude-sonnet-5-6"
+    data.fallback_chains["chat"] = [data.providers["openai1"]]
+    data.fallback_chains["vlm"] = [anthropic_provider, data.providers["ollama1"]]
+    _patch_setup_dependencies(hass, monkeypatch, data)
+    _patch_anthropic_provider(monkeypatch, AsyncMock())
+
+    assert await cast("Any", hga_component).async_setup_entry(hass, entry) is True
+
+    vlm_primary = _configurable(entry.runtime_data.vision_model, 0)
+    assert vlm_primary["model"] == "claude-sonnet-5-6"
+    assert vlm_primary["reasoning_effort"] == "low"
+    assert "thinking" not in vlm_primary
 
 
 @pytest.mark.asyncio
@@ -2274,7 +2370,7 @@ async def test_two_openai_compatible_servers_each_get_their_own_client(
     def _chat_openai(*_args: Any, base_url: str = "", **_kwargs: Any) -> FakeRunnable:
         return FakeRunnable(base_url)
 
-    monkeypatch.setattr(hga_component, "ChatOpenAI", _chat_openai)
+    monkeypatch.setattr(hga_component, "CompatibleChatOpenAI", _chat_openai)
 
     assert await cast("Any", hga_component).async_setup_entry(hass, entry)
 
@@ -2544,7 +2640,7 @@ async def test_two_compatible_servers_are_two_servers_for_the_gpu_gates(
         return MagicMock()
 
     monkeypatch.setattr(hga_component, "openai_compatible_healthy", _healthy)
-    monkeypatch.setattr(hga_component, "ChatOpenAI", _chat_openai)
+    monkeypatch.setattr(hga_component, "CompatibleChatOpenAI", _chat_openai)
     monkeypatch.setattr(hga_component, "LLMExplainer", _explainer)
     caplog.set_level("INFO")
 
@@ -2933,3 +3029,180 @@ async def test_a_check_with_nothing_configured_logs_at_debug(
     assert await check(hass, "") is False
 
     assert [r.levelname for r in caplog.records] == ["DEBUG"]
+
+
+@pytest.mark.asyncio
+async def test_setup_reads_ollama_thinking_before_configuring_models(
+    hass: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Capabilities are read from the healthy servers before any model is bound (#1141).
+
+    reasoning_field reads what the load learned, so a call made before it
+    would go by the model name again and leave reasoning Off ignored.
+    """
+    fallback_url = "http://ollama-fallback:11434"
+    events: list[tuple[str, Any]] = []
+
+    async def _only_primary_up(_hass: Any, url: str, **_kwargs: Any) -> bool:
+        return url == "http://ollama"
+
+    async def _load(_hass: Any, urls: Any, **_kwargs: Any) -> None:
+        events.append(("load", list(urls)))
+
+    real_reasoning_field = hga_component.reasoning_field
+
+    def _reasoning_field(**kwargs: Any) -> Any:
+        events.append(("reasoning_field", kwargs.get("base_url")))
+        return real_reasoning_field(**kwargs)
+
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    data = _fallback_setup_data()
+    data.options[CONF_CHAT_MODEL_PROVIDER] = "ollama"
+    _patch_setup_dependencies(hass, monkeypatch, data)
+    monkeypatch.setattr(
+        hga_component,
+        "configured_ollama_urls",
+        lambda *_args, **_kwargs: ["http://ollama", fallback_url],
+    )
+    monkeypatch.setattr(hga_component, "ollama_healthy", _only_primary_up)
+    monkeypatch.setattr(hga_component, "async_load_ollama_thinking", _load)
+    monkeypatch.setattr(hga_component, "reasoning_field", _reasoning_field)
+
+    assert await cast("Any", hga_component).async_setup_entry(hass, entry)
+
+    assert events[0] == ("load", ["http://ollama"])
+    assert [kind for kind, _ in events].count("load") == 1
+    calls = [url for kind, url in events if kind == "reasoning_field"]
+    assert calls
+    assert "http://ollama" in calls
+    # Every call names its server, or the report is never consulted.
+    assert all(calls)
+
+
+def _former_defaults_only(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    """Let setup learn that *url* holds only the pre-3.47.0 defaults."""
+
+    async def _load(_hass: Any, _urls: Any, **_kwargs: Any) -> None:
+        utils._OLLAMA_INSTALLED[utils._ollama_server_key(url)] = frozenset(
+            {"gpt-oss:latest", "qwen3-vl:8b", "qwen3:8b", "qwen3:4b"}
+        )
+
+    monkeypatch.setattr(hga_component, "async_load_ollama_thinking", _load)
+
+
+@pytest.mark.asyncio
+async def test_a_cloud_features_ollama_fallback_keeps_the_model_it_has(
+    hass: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A fallback of another type saves no model name, so the default runs (#1107).
+
+    When the default changed, a server holding only the earlier one would
+    have been asked for a model it lacks, and the fallback would always fail.
+    """
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    data = _fallback_setup_data()
+    data.providers["ollama1"].data["settings"] = {"base_url": "http://ollama"}
+    _patch_setup_dependencies(hass, monkeypatch, data)
+    _former_defaults_only(monkeypatch, "http://ollama")
+
+    assert await cast("Any", hga_component).async_setup_entry(hass, entry)
+
+    chat = entry.runtime_data.chat_model
+    assert isinstance(chat, FallbackChatModel)
+    fallback = cast("FakeConfiguredModel", chat.chain[1][0])
+    assert fallback.config["configurable"]["model"] == "gpt-oss"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unnamed", "expected"), [({"chat"}, "gpt-oss"), (set(), "qwen3.8")]
+)
+async def test_only_an_unsaved_ollama_model_falls_back_to_the_former_default(
+    hass: Any, monkeypatch: pytest.MonkeyPatch, unnamed: set[str], expected: str
+) -> None:
+    """A model name the user saved is run as saved, pulled or not (#1107)."""
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    data = _fallback_setup_data()
+    data.options[CONF_CHAT_MODEL_PROVIDER] = "ollama"
+    data.options[CONF_OLLAMA_CHAT_MODEL] = RECOMMENDED_OLLAMA_CHAT_MODEL
+    data.fallback_chains["chat"] = [data.providers["ollama1"]]
+    _patch_setup_dependencies(hass, monkeypatch, data)
+    _former_defaults_only(monkeypatch, "http://ollama")
+    monkeypatch.setattr(
+        hga_component, "unnamed_ollama_categories", lambda _entry: unnamed
+    )
+
+    assert await cast("Any", hga_component).async_setup_entry(hass, entry)
+
+    chat = cast("FakeConfiguredModel", _only_member(entry.runtime_data.chat_model))
+    assert chat.config["configurable"]["model"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("category", "model_key"),
+    [
+        ("vlm", CONF_OLLAMA_VLM),
+        ("summarization", CONF_OLLAMA_SUMMARIZATION_MODEL),
+        ("sentinel", CONF_OLLAMA_SENTINEL_MODEL),
+    ],
+)
+async def test_each_unnamed_category_asks_its_own_server(
+    hass: Any, monkeypatch: pytest.MonkeyPatch, category: str, model_key: str
+) -> None:
+    """Only the category's own server decides which default it runs (#1107)."""
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    data = _fallback_setup_data()
+    own = f"http://{category}-server:11434"
+    data.options[OLLAMA_CATEGORY_URL_KEYS[category]] = own
+    _patch_setup_dependencies(hass, monkeypatch, data)
+    _former_defaults_only(monkeypatch, own)
+    monkeypatch.setattr(
+        hga_component, "unnamed_ollama_categories", lambda _entry: {category, "chat"}
+    )
+
+    assert await cast("Any", hga_component).async_setup_entry(hass, entry)
+
+    options = entry.runtime_data.options
+    assert options[model_key] == FORMER_OLLAMA_MODELS[category]
+    assert options[CONF_OLLAMA_CHAT_MODEL] == RECOMMENDED_OLLAMA_CHAT_MODEL
+
+
+@pytest.mark.asyncio
+async def test_an_ollama_backup_picks_its_own_default(
+    hass: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A default chosen for the primary's server is not the backup's (#1107).
+
+    The backup inherits the model a feature names (#1022), but with none
+    named it was asked for the primary's default, which it may not have.
+    """
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    data = _ollama_primary_with_a_second_server()
+    _patch_setup_dependencies(hass, monkeypatch, data)
+    _capture_recheck(monkeypatch)
+    _former_defaults_only(monkeypatch, "http://mac-mini:11434")
+    monkeypatch.setattr(
+        hga_component, "unnamed_ollama_categories", lambda _entry: {"chat"}
+    )
+
+    assert await cast("Any", hga_component).async_setup_entry(hass, entry)
+
+    chat = entry.runtime_data.chat_model
+    assert isinstance(chat, FallbackChatModel)
+    primary, backup = (
+        cast("FakeConfiguredModel", member[0]).config["configurable"]
+        for member in chat.chain
+    )
+    assert primary["model"] == RECOMMENDED_OLLAMA_CHAT_MODEL
+    assert backup["model"] == "gpt-oss"
+    # The rest of the primary's settings still carry over.
+    assert backup["num_ctx"] == 8192

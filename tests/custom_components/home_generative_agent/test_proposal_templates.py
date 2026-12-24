@@ -5,9 +5,20 @@ from __future__ import annotations
 
 import hashlib
 
+import pytest
+
+from custom_components.home_generative_agent.sentinel.discovery_semantic import (
+    candidate_semantic_key,
+    rule_semantic_key,
+)
+from custom_components.home_generative_agent.sentinel.evidence_paths import (
+    camera_evidence_entity_ids,
+    inactivity_signal,
+)
 from custom_components.home_generative_agent.sentinel.proposal_templates import (
     _entry_kind,
     _extract_entity_id_from_evidence_path,
+    _extract_threshold,
     _extract_threshold_numeric,
     _find_battery_sensor_entity_ids,
     _find_camera_id,
@@ -984,9 +995,14 @@ def test_normalize_candidate_unknown_person_camera_when_home_any_camera_indeterm
     assert normalized.params == {"camera_selector": "any"}
 
 
-def test_normalize_candidate_unknown_person_camera_infers_camera_from_candidate_id() -> (
-    None
-):
+def test_normalize_candidate_camera_is_not_guessed_from_candidate_id() -> None:
+    """
+    A camera is read from the evidence, never from the candidate ID (#1220).
+
+    The ID's words once named camera.frontgate here, and camera.activity for
+    an ID ending "..._camera_animal_activity_night". With no camera cited and
+    none in the prose, nothing says which camera to watch.
+    """
     candidate = {
         "candidate_id": "unknown_person_camera_home_frontgate",
         "title": "Unknown person detected while residents are home",
@@ -996,11 +1012,197 @@ def test_normalize_candidate_unknown_person_camera_infers_camera_from_candidate_
         "confidence_hint": 0.7,
         "evidence_paths": ["derived.anyone_home"],
     }
+    result = explain_normalize_candidate(candidate)
+    assert result.normalized is None
+    assert (result.details or {}).get("camera_id", "missing") is None
+
+    # Prose that says "camera" still gets the rule for any camera.
+    candidate["summary"] = "A camera saw an unknown person while occupants are present."
     normalized = normalize_candidate(candidate)
     assert normalized is not None
-    assert normalized.template_id == "unknown_person_camera_when_home"
-    assert normalized.rule_id == "unknown_person_camera_when_home_camera_frontgate"
-    assert normalized.params == {"camera_entity_id": "camera.frontgate"}
+    assert normalized.rule_id == "unknown_person_camera_when_home_any_camera"
+    assert normalized.params == {"camera_selector": "any"}
+
+
+@pytest.mark.parametrize(
+    "candidate_id",
+    [
+        # The words after "camera" once named camera.activity.
+        "frontporch_camera_stranger_activity_home",
+        # Every word after "camera" a stopword once meant any camera.
+        "unknown_person_frontporch_camera_home",
+    ],
+)
+@pytest.mark.parametrize(
+    "camera_path",
+    [
+        "entities[entity_ids contains camera.frontporch].recognized_people",
+        "entities[entity_ids contains 'camera.frontporch'].recognized_people",
+        "entities[camera.frontporch].recognized_people",
+        "entities[entity_id=camera.frontporch].state",
+        "camera_activity[camera_entity_id=camera.frontporch].recognized_people",
+        "camera_activity[camera_entity_id=frontporch].recognized_people",
+        "camera_activity[entity_id=camera.frontporch].recognized_people",
+    ],
+)
+def test_normalize_candidate_unknown_person_camera_reads_every_evidence_form(
+    candidate_id: str, camera_path: str
+) -> None:
+    """The rule names the cited camera, and its key matches the proposal's (#1220)."""
+    candidate = {
+        "candidate_id": candidate_id,
+        "title": "Unknown person on front porch camera while home",
+        "summary": "Front porch camera saw an unrecognized person while someone is home.",
+        "pattern": "unknown person while home",
+        "suggested_type": "security",
+        "confidence_hint": 0.7,
+        "evidence_paths": ["derived.anyone_home", camera_path],
+    }
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert normalized.rule_id == "unknown_person_camera_when_home_camera_frontporch"
+    assert normalized.params == {"camera_entity_id": "camera.frontporch"}
+    rule = {
+        "rule_id": normalized.rule_id,
+        "template_id": normalized.template_id,
+        "params": normalized.params,
+    }
+    assert rule_semantic_key(rule) == candidate_semantic_key(candidate)
+
+
+def test_normalize_candidate_two_cameras_rule_and_key_name_the_first() -> None:
+    """The rule is built on the first camera cited, and the key names it too."""
+    candidate = {
+        "candidate_id": "unknown_person_two_cameras_home",
+        "title": "Unknown person on camera while home",
+        "summary": "A camera saw an unrecognized person while someone is home.",
+        "pattern": "unknown person while home",
+        "suggested_type": "security",
+        "confidence_hint": 0.7,
+        "evidence_paths": [
+            "entities[entity_ids contains camera.porch].recognized_people",
+            "camera_activity[camera_entity_id=camera.backyard].recognized_people",
+            "derived.anyone_home",
+        ],
+    }
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert normalized.params == {"camera_entity_id": "camera.porch"}
+    rule = {
+        "rule_id": normalized.rule_id,
+        "template_id": normalized.template_id,
+        "params": normalized.params,
+    }
+    assert rule_semantic_key(rule) == candidate_semantic_key(candidate)
+
+
+@pytest.mark.parametrize(
+    "camera_path",
+    [
+        "entities[entity_id=camera.porch].state",
+        "entities[entity_ids contains camera.porch].state",
+        "camera_activity[camera_entity_id=camera.porch].last_activity",
+    ],
+)
+def test_battery_candidate_citing_a_camera_keeps_its_battery_key(
+    camera_path: str,
+) -> None:
+    """A cited camera alone does not take a battery candidate off its key."""
+    candidate = {
+        "candidate_id": "cam_battery_baseline",
+        "title": "Battery baseline deviation",
+        "summary": "The camera battery reading deviates from its baseline.",
+        "pattern": "baseline deviation",
+        "confidence_hint": 0.6,
+        "evidence_paths": ["entities[entity_id=sensor.cam_battery].state", camera_path],
+    }
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert normalized.template_id == "low_battery_sensors"
+    rule = {
+        "rule_id": normalized.rule_id,
+        "template_id": normalized.template_id,
+        "params": normalized.params,
+    }
+    assert rule_semantic_key(rule) == candidate_semantic_key(candidate)
+
+
+def _away_motion_candidate(camera_path: str) -> dict[str, object]:
+    return {
+        "candidate_id": "hall_motion_away",
+        "title": "Motion while away",
+        "summary": "Motion detected in the hall when nobody is home.",
+        "pattern": "motion while away",
+        "confidence_hint": 0.6,
+        "evidence_paths": [
+            "entities[entity_id=binary_sensor.hall_motion].state",
+            "not derived.anyone_home",
+            camera_path,
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    "camera_path",
+    [
+        "entities[entity_id=camera.porch].state",
+        "entities[entity_ids contains camera.porch].snapshot_summary",
+        "entities[camera.porch].state",
+    ],
+)
+def test_away_motion_naming_a_camera_entity_keeps_the_plain_motion_rule(
+    camera_path: str,
+) -> None:
+    """
+    A camera named beside the motion sensor does not change the rule (#1220).
+
+    The motion-without-camera rule ignores occupancy, so it could alert
+    while someone is home and stay silent while away.
+    """
+    candidate = _away_motion_candidate(camera_path)
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert normalized.template_id == "motion_detected_while_away"
+    assert normalized.params == {"motion_entity_ids": ["binary_sensor.hall_motion"]}
+    rule = {
+        "rule_id": normalized.rule_id,
+        "template_id": normalized.template_id,
+        "params": normalized.params,
+    }
+    assert rule_semantic_key(rule) == candidate_semantic_key(candidate)
+
+
+@pytest.mark.parametrize(
+    "camera_path",
+    [
+        "camera_activity[camera_entity_id=camera.porch].last_activity",
+        "camera_activity[entity_id=porch]",
+    ],
+)
+def test_away_motion_citing_camera_activity_keeps_the_camera_rule(
+    camera_path: str,
+) -> None:
+    normalized = normalize_candidate(_away_motion_candidate(camera_path))
+    assert normalized is not None
+    assert normalized.template_id == "motion_without_camera_activity"
+    assert normalized.params["camera_entity_id"] == "camera.porch"
+
+
+def test_camera_evidence_ignores_what_is_not_a_camera_citation() -> None:
+    assert (
+        camera_evidence_entity_ids(
+            [
+                "entities[31].state",
+                "entities[entity_id=sensor.camera_battery].state",
+                "entities[entity_ids contains binary_sensor.porch_motion].state",
+                "camera_activity[3].last_activity",
+                "derived.is_night",
+                None,
+            ]
+        )
+        == []
+    )
+    assert camera_evidence_entity_ids(None) == []
 
 
 # ---------------------------------------------------------------------------
@@ -2139,10 +2341,9 @@ def test_qualitative_hours_still_count_as_duration() -> None:
 def test_find_camera_id_accepts_all_quote_styles() -> None:
     """Codex P2: double-quoted and backticked camera evidence paths resolve."""
     for quote in ("", "'", '"', "`"):
-        candidate = {"candidate_id": "cam_check"}
         paths = [f"entities[entity_id={quote}camera.front_porch{quote}].state"]
-        assert _find_camera_id(paths, candidate) == "camera.front_porch"
-    assert _find_camera_id(['entities[entity_id="sensor.foo"].state'], {}) is None
+        assert _find_camera_id(paths) == "camera.front_porch"
+    assert _find_camera_id(['entities[entity_id="sensor.foo"].state']) is None
 
 
 def _issue_516_candidate() -> dict[str, object]:
@@ -2742,6 +2943,273 @@ def test_issue_518_staleness_prose_stays_unsupported() -> None:
                 "motion_detected_at_night_while_away",
             }
         )
+
+
+def _issue_1162_candidate(
+    title: str, summary: str, extra_paths: tuple[str, ...] = ()
+) -> dict[str, object]:
+    """Motion-sensor candidate from issue #1162 while nobody is home."""
+    return {
+        "candidate_id": "hallway_no_motion_while_away",
+        "title": title,
+        "summary": summary,
+        # A neutral pattern, so the title and summary alone decide the routing.
+        "pattern": "state_change",
+        "confidence_hint": 0.6,
+        "evidence_paths": [
+            "entities[entity_ids contains binary_sensor.hallway_motion].state",
+            "not derived.anyone_home",
+            *extra_paths,
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("title", "summary"),
+    [
+        (
+            "No motion for 24 hours while away",
+            (
+                "binary_sensor.hallway_motion reports no motion for 24 hours "
+                "while no one is home."
+            ),
+        ),
+        (
+            "Hallway quiet while away",
+            (
+                "binary_sensor.hallway_motion has not detected motion for 12 hours "
+                "while nobody is home."
+            ),
+        ),
+        (
+            "Hallway quiet while away",
+            "Alert when motion has not been detected for 24 hours while away.",
+        ),
+        (
+            "Motion not detected for 24 hours while away",
+            "Watches binary_sensor.hallway_motion while nobody is home.",
+        ),
+        (
+            "Hallway quiet while away",
+            "Alert when no new motion occurs for 24 hours while away.",
+        ),
+        (
+            "Hallway quiet while away",
+            (
+                "binary_sensor.hallway_motion hasn\u2019t detected motion in the "
+                "last 12 hours while nobody is home."
+            ),
+        ),
+        (
+            "Hallway inactivity while away",
+            "Flags inactivity on binary_sensor.hallway_motion for 6 hours when away.",
+        ),
+        (
+            "No hallway movement while away",
+            "binary_sensor.hallway_motion has seen no movement since yesterday.",
+        ),
+    ],
+)
+def test_issue_1162_inactivity_is_not_a_motion_rule(title: str, summary: str) -> None:
+    """
+    An inactivity proposal must not register a motion-detected rule.
+
+    The motion templates fire when motion *is* detected and have no duration,
+    so "no motion for N hours" would become its opposite. No inactivity
+    template exists, so the candidate stays unsupported.
+    """
+    result = explain_normalize_candidate(_issue_1162_candidate(title, summary))
+    assert result.normalized is None
+    assert result.reason_code == "unsupported_pattern"
+
+
+@pytest.mark.parametrize(
+    ("title", "summary"),
+    [
+        (
+            "Motion while away",
+            "binary_sensor.hallway_motion detects motion while no one is home.",
+        ),
+        # Wording that states the expected baseline is still a motion rule:
+        # it names the trigger, so the absence is not what it alerts on.
+        (
+            "Unexpected motion while away",
+            (
+                "No motion expected while everyone is away; alert when "
+                "binary_sensor.hallway_motion detects motion."
+            ),
+        ),
+        (
+            "Motion while away",
+            (
+                "The sensor should not detect motion while everyone is away. Alert "
+                "whenever binary_sensor.hallway_motion turns on."
+            ),
+        ),
+        (
+            "Motion while away",
+            (
+                "The hallway is normally inactive while residents are away; alert "
+                "when binary_sensor.hallway_motion detects motion."
+            ),
+        ),
+    ],
+)
+def test_issue_1162_detected_motion_still_maps(title: str, summary: str) -> None:
+    """Detected-motion wording keeps the away template."""
+    normalized = normalize_candidate(_issue_1162_candidate(title, summary))
+    assert normalized is not None
+    assert normalized.template_id == "motion_detected_while_away"
+    assert normalized.params["motion_entity_ids"] == ["binary_sensor.hallway_motion"]
+
+
+def test_issue_1162_inactivity_with_camera_is_not_a_motion_rule() -> None:
+    """The camera route must not take an inactivity proposal either."""
+    candidate = _issue_1162_candidate(
+        "No motion at night while away",
+        (
+            "Alert after no motion for 24 hours on binary_sensor.hallway_motion "
+            "while away; camera.hallway supplies corroborating activity evidence."
+        ),
+        ("camera_activity[entity_id=camera.hallway].last_activity", "derived.is_night"),
+    )
+    result = explain_normalize_candidate(candidate)
+    assert result.normalized is None
+    assert result.reason_code == "unsupported_pattern"
+
+
+def test_issue_1162_motion_without_camera_activity_still_maps() -> None:
+    """Detected motion with no camera activity keeps the camera template."""
+    candidate = _issue_1162_candidate(
+        "Motion detected with no camera activity",
+        "Motion on binary_sensor.hallway_motion with no camera activity.",
+        ("camera_activity[entity_id=camera.hallway]",),
+    )
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert normalized.template_id == "motion_without_camera_activity"
+
+
+def _issue_1162_alarm_candidate(summary: str, *, night: bool) -> dict[str, object]:
+    paths = [
+        "entities[entity_id=binary_sensor.hallway_motion].state",
+        "entities[entity_id=alarm_control_panel.home_alarm].state",
+        "entities[entity_id=person.resident].state",
+    ]
+    if night:
+        paths.append("derived.is_night")
+    return {
+        "candidate_id": "hallway_alarm_motion",
+        "title": "Hallway motion and alarm disarmed",
+        "summary": summary,
+        "pattern": "state_change",
+        "confidence_hint": 0.6,
+        "evidence_paths": paths,
+    }
+
+
+@pytest.mark.parametrize(
+    ("night", "template_id"),
+    [
+        (False, "motion_while_alarm_disarmed_and_home_present"),
+        (True, "motion_detected_at_night_while_alarm_disarmed"),
+    ],
+)
+def test_issue_1162_alarm_motion_routes(night: bool, template_id: str) -> None:  # noqa: FBT001
+    """Both alarm-motion routes refuse inactivity and keep detected motion."""
+    inactivity = _issue_1162_alarm_candidate(
+        (
+            "No motion for 8 hours on binary_sensor.hallway_motion while someone "
+            "is home and the alarm is disarmed."
+        ),
+        night=night,
+    )
+    result = explain_normalize_candidate(inactivity)
+    assert result.normalized is None or result.normalized.template_id != template_id
+
+    motion = _issue_1162_alarm_candidate(
+        (
+            "Motion on binary_sensor.hallway_motion while someone is home and "
+            "the alarm is disarmed."
+        ),
+        night=night,
+    )
+    normalized = normalize_candidate(motion)
+    assert normalized is not None
+    assert normalized.template_id == template_id
+
+
+@pytest.mark.parametrize(
+    ("title", "summary"),
+    [
+        (
+            "Hallway quiet while away",
+            "No activity for 24 hours on the motion sensor while away.",
+        ),
+        ("Hallway quiet while away", "Motion sensor stayed off all day while away."),
+        (
+            "Hallway quiet while away",
+            "binary_sensor.hallway_motion reports no motion while nobody is home.",
+        ),
+        (
+            "Hallway quiet while away",
+            "binary_sensor.hallway_motion has been idle since the morning.",
+        ),
+    ],
+)
+def test_issue_1166_inactivity_without_a_duration(title: str, summary: str) -> None:
+    """Inactivity wording needs no duration and no motion word next to it."""
+    result = explain_normalize_candidate(_issue_1162_candidate(title, summary))
+    assert result.normalized is None
+    assert result.reason_code == "unsupported_pattern"
+
+
+def test_issue_1166_baseline_with_an_unrelated_duration_stays_refused() -> None:
+    """A baseline plus a duration stays refused, as on main; it fails safe."""
+    result = explain_normalize_candidate(
+        _issue_1162_candidate(
+            "Unexpected motion while away",
+            (
+                "No motion is expected while away. Alert if motion is detected "
+                "more than 10 minutes after everyone leaves."
+            ),
+        )
+    )
+    assert result.normalized is None
+    assert result.reason_code == "unsupported_pattern"
+
+
+def test_issue_1166_camera_rule_wording_stays_refused() -> None:
+    """The camera rule's own wording stays refused, as on main; it fails safe."""
+    result = explain_normalize_candidate(
+        _issue_1162_candidate(
+            "Motion without camera activity",
+            "Motion sensor active but no camera motion detected within 5 minutes.",
+            ("camera_activity[entity_id=camera.hallway]",),
+        )
+    )
+    assert result.normalized is None
+    assert result.reason_code == "unsupported_pattern"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("no motion for 24 hours", True),
+        # No duration and no attached motion subject: left as on main.
+        ("motion hasn\u2019t been detected today", False),
+        ("the hallway sensor has been quiet", False),
+        ("no motion expected; alert when the sensor detects motion", False),
+        ("no motion expected. motion sensor active at night", False),
+        # A negated trigger is part of the inactivity wording.
+        ("alert if motion is not detected for an hour", True),
+        ("sensor does not detect motion for 2 hours", True),
+        ("no camera activity when motion is detected", False),
+        ("motion detected while away", False),
+    ],
+)
+def test_issue_1166_inactivity_signal(text: str, expected: bool) -> None:  # noqa: FBT001
+    assert inactivity_signal(text) is expected
 
 
 def test_issue_518_open_entry_prose_stays_unsupported() -> None:
@@ -3894,3 +4362,600 @@ def test_normalize_candidate_explicit_time_of_day_pattern_honored() -> None:
     assert normalized is not None
     assert normalized.template_id == "time_of_day_anomaly"
     assert normalized.params == {"entity_id": "sensor.attic_temperature"}
+
+
+_PLAYROOM_LOCK_MOTION_CANDIDATE = {
+    "candidate_id": "candidate_playroom_door_unlocked_with_motion",
+    "title": "Playroom Door Unlocked During External Motion",
+    "summary": (
+        "Flags when the playroom door lock is unlocked while motion is "
+        "detected near the playroom door, indicating a potential security "
+        "breach or unauthorized access."
+    ),
+    "evidence_paths": [
+        "entities[entity_ids contains lock.playroom_door_lock].state",
+        "entities[entity_ids contains binary_sensor.playroomdoor_vmd3_0].state",
+        "derived.anyone_home",
+    ],
+    "pattern": "state_correlation",
+    "confidence_hint": 0.8,
+}
+
+
+def test_find_entry_ids_skips_motion_sensor_on_door_named_camera() -> None:
+    """A camera named "...door" must not make its motion sensor an entry."""
+    assert _find_entry_entity_ids(
+        [
+            "entities[entity_id=binary_sensor.playroomdoor_vmd3_0].state",
+            "entities[entity_id=binary_sensor.frontdoor_motion].state",
+            "entities[entity_id=playroomdoor_vmd4_camera1profile1].state",
+            "entities[entity_id=binary_sensor.playroom_door_contact].state",
+        ]
+    ) == ["binary_sensor.playroom_door_contact"]
+
+
+def test_lock_and_motion_candidate_is_not_an_open_entry_rule() -> None:
+    """Field case: a lock+camera-motion candidate became "door open" on motion."""
+    normalized = explain_normalize_candidate(_PLAYROOM_LOCK_MOTION_CANDIDATE).normalized
+    assert normalized is not None
+    assert normalized.template_id == "unlocked_lock_when_home"
+    assert normalized.params == {"lock_entity_id": "lock.playroom_door_lock"}
+
+
+def _entry_probe_candidate(title: str, entity_ids: list[str]) -> dict:
+    return {
+        "candidate_id": "entry_probe",
+        "title": title,
+        "summary": title,
+        "evidence_paths": [
+            *(f"entities[entity_id={entity_id}].state" for entity_id in entity_ids),
+            "derived.anyone_home",
+        ],
+    }
+
+
+def test_entry_contacts_with_non_entry_words_stay_entries() -> None:
+    """Only motion names are excluded: a real contact keeps its entry rule."""
+    normalized = explain_normalize_candidate(
+        _entry_probe_candidate(
+            "Safety door open or front lock unlocked while home",
+            ["binary_sensor.safety_door_contact", "lock.front"],
+        )
+    ).normalized
+    assert normalized is not None
+    assert normalized.template_id == "open_entry_when_home"
+    assert normalized.params == {
+        "entry_entity_ids": ["binary_sensor.safety_door_contact"]
+    }
+
+    normalized = explain_normalize_candidate(
+        _entry_probe_candidate(
+            "Alarm disarmed with door open",
+            [
+                "alarm_control_panel.home",
+                "binary_sensor.front_door_contact",
+                "binary_sensor.front_door_tamper",
+            ],
+        )
+    ).normalized
+    assert normalized is not None
+    assert normalized.params["entry_entity_ids"] == [
+        "binary_sensor.front_door_contact",
+        "binary_sensor.front_door_tamper",
+    ]
+
+
+def test_excluded_door_motion_sensor_does_not_promote_another_entity() -> None:
+    """The text fallback must not pick a stand-in for the excluded sensor."""
+    result = explain_normalize_candidate(
+        _entry_probe_candidate(
+            "Door open while home with motion and network connectivity",
+            ["binary_sensor.frontdoor_motion", "binary_sensor.network_connected"],
+        )
+    )
+    normalized = result.normalized
+    assert normalized is None or "binary_sensor.network_connected" not in str(
+        normalized.params
+    )
+
+
+def test_excluded_window_motion_sensor_does_not_select_every_window() -> None:
+    result = explain_normalize_candidate(
+        _entry_probe_candidate(
+            "Window open at night while away",
+            ["binary_sensor.window_motion"],
+        )
+    )
+    normalized = result.normalized
+    assert (
+        normalized is None
+        or normalized.template_id != "open_any_window_at_night_while_away"
+    )
+
+
+def test_motion_named_covers_stay_entries() -> None:
+    """Motion Blinds covers (cover.motionblinds_*) are real entries."""
+    assert _find_entry_entity_ids(
+        [
+            "entities[entity_id=cover.motionblinds_window].state",
+            "entities[entity_id=cover.garage_door_motion].state",
+            "entities[entity_id=binary_sensor.kitchen_window].state",
+        ]
+    ) == [
+        "binary_sensor.kitchen_window",
+        "cover.garage_door_motion",
+        "cover.motionblinds_window",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Low-side thresholds (#958)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("crawlspace temperature drops below 3", (3.0, True)),
+        ("humidity under 30% for over 2 hours", (30.0, True)),
+        ("freezer temperature below -18", (-18.0, True)),
+        ("freezer temperature below \u201318 c", (-18.0, True)),
+        ("temperature < 0", (0.0, True)),
+        ("temperature <= 5 c", (5.0, True)),
+        ("at or below 1,5", (1.5, True)),
+        ("below \u22125,5", (-5.5, True)),
+        ("less than 1,000 ppm", (1000.0, True)),
+        # A number that ends a sentence or a clause is still a threshold.
+        ("temperature drops below 3.", (3.0, True)),
+        ("power exceeds 100, at night", (100.0, False)),
+        ("power exceeds 1500.", (1500.0, False)),
+        # Both sides named: the high side, as before the low side was read.
+        ("above 30 or below 5", (30.0, False)),
+        ("below 5 or above 30", (30.0, False)),
+        ("usually under 30, exceeds 40", (40.0, False)),
+        # The high side is what it was.
+        ("co2 exceeds 1,000 ppm", (1000.0, False)),
+        ("above 0", None),
+        # Not readings: a duration, a statistic, a multiple, a share.
+        ("on for under 30 minutes", None),
+        ("less than 2 hours", None),
+        ("changes in under 30 seconds", None),
+        ("recovers in under 10 sec", None),
+        ("below 24h baseline", None),
+        ("falls below 7-day average", None),
+        ("less than 2 days", None),
+        ("drops below 2 standard deviations", None),
+        ("under 3 sigma", None),
+        ("below 5th percentile", None),
+        ("below 2x the usual", None),
+        ("under 50% of normal", None),
+        ("below 80 percent of normal", None),
+        ("above 150% of normal", None),
+        ("over 30 seconds", None),
+        ("above 2 standard deviations", None),
+        # Part of a word, or no number at all.
+        ("thunder 5", None),
+        ("below the usual level", None),
+        # The normal range, not the alert.
+        ("humidity normally stays below 60%; flag deviations", None),
+        ("fails to drop below 25 overnight", None),
+        ("is never below 5", None),
+        # Wording that is an alert as often as not is read.
+        ("alert if temperature remains below 3", (3.0, True)),
+        ("when not home, alert if temperature drops below 3", (3.0, True)),
+        ("garage is not heated and temperature drops below 3", (3.0, True)),
+        ("alert when temperature stays below 10", (10.0, True)),
+        ("normally around 20 c, alert if temperature drops below 3 c", (3.0, True)),
+        ("normally steady but alert when it drops below 3", (3.0, True)),
+        # Statistics in their short spellings.
+        ("falls below -2\u03c3 relative to its daily mean", None),
+        ("falls below 2 sd from its mean", None),
+        ("above 2 stddev", None),
+        # A share of the time is a reading.
+        ("humidity above 80% of the time", (80.0, False)),
+        ("humidity below 30 percent of the time", (30.0, True)),
+        # ... but only inside its own clause.
+        ("normally steady. alert when it drops below 3", (3.0, True)),
+        # A number too long to be a float is no threshold.
+        ("below " + "9" * 400, None),
+    ],
+)
+def test_the_threshold_and_its_side_are_read_from_the_text(
+    text: str, expected: tuple[float, bool] | None
+) -> None:
+    """A low-side threshold is a rule of its own, not a baseline (#958)."""
+    assert _extract_threshold(text, low_side=True) == expected
+
+
+def test_a_power_candidate_gets_no_low_side_threshold() -> None:
+    """An idle appliance is "power below 5 W"; the rule would always fire."""
+    assert _extract_threshold("power drops below 5 w", low_side=False) is None
+    assert _extract_threshold("power above 5 w", low_side=False) == (5.0, False)
+
+
+def _crawlspace_candidate(summary: str) -> dict[str, object]:
+    return {
+        "candidate_id": "crawlspace_freeze_risk",
+        "title": "Crawlspace Freeze Risk",
+        "summary": summary,
+        "pattern": "sensor.crawlspace_temperature state",
+        "suggested_type": "environment",
+        "confidence_hint": 0.7,
+        "evidence_paths": ["entities[entity_id=sensor.crawlspace_temperature].state"],
+    }
+
+
+def test_a_freeze_warning_becomes_a_low_side_threshold_rule() -> None:
+    """It registered a baseline rule, which is not what the card said (#958)."""
+    normalized = normalize_candidate(
+        _crawlspace_candidate("Crawlspace temperature drops below 3.")
+    )
+
+    assert normalized is not None
+    assert normalized.template_id == "sensor_threshold_condition"
+    assert normalized.params["sensor_entity_id"] == "sensor.crawlspace_temperature"
+    assert normalized.params["threshold"] == 3.0
+    assert normalized.params["below"] is True
+
+
+def test_a_high_side_rule_keeps_the_params_it_had() -> None:
+    """No new param on it: an existing rule and a new one stay the same rule."""
+    normalized = normalize_candidate(
+        _crawlspace_candidate("Crawlspace temperature rises above 35.")
+    )
+
+    assert normalized is not None
+    assert normalized.template_id == "sensor_threshold_condition"
+    assert normalized.params["threshold"] == 35.0
+    assert "below" not in normalized.params
+
+
+@pytest.mark.parametrize(
+    ("entity_id", "summary"),
+    [
+        ("sensor.washer_power", "Washer power drops below 5 W."),
+        ("sensor.fridge_power", "Fridge power below 10 W for over 2 hours."),
+        ("sensor.house_energy", "Daily energy below 1 kWh."),
+        # Power wording on an environmental sensor keeps the old route too.
+        ("sensor.crawlspace_temperature", "Heater power lost: drops below 3."),
+    ],
+)
+def test_low_side_power_wording_does_not_become_a_threshold_rule(
+    entity_id: str, summary: str
+) -> None:
+    """The low side is for environmental readings only (#958 review)."""
+    candidate = _crawlspace_candidate(summary)
+    candidate["pattern"] = f"{entity_id} state"
+    candidate["evidence_paths"] = [f"entities[entity_id={entity_id}].state"]
+
+    normalized = normalize_candidate(candidate)
+
+    assert normalized is None or normalized.template_id != "sensor_threshold_condition"
+
+
+def test_a_described_normal_range_does_not_become_the_alert() -> None:
+    """A rule from "normally stays below 60%" would fire on every reading."""
+    candidate = _crawlspace_candidate(
+        "Crawlspace temperature normally stays below 25; flag unusual values."
+    )
+
+    normalized = normalize_candidate(candidate)
+
+    assert normalized is not None
+    assert normalized.template_id != "sensor_threshold_condition"
+
+
+def _power_candidate(summary: str) -> dict[str, object]:
+    return {
+        "candidate_id": "dishwasher_high_power",
+        "title": "Dishwasher High Power",
+        "summary": summary,
+        "pattern": "sensor.dishwasher_power state",
+        "suggested_type": "appliance",
+        "confidence_hint": 0.7,
+        "evidence_paths": ["entities[entity_id=sensor.dishwasher_power].state"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("summary", "threshold", "unit"),
+    [
+        ("Dishwasher power above 100 W.", 100.0, "W"),
+        ("Dishwasher power above 100W at night.", 100.0, "W"),
+        ("Dishwasher power exceeds 1.5 kW.", 1.5, "kW"),
+        ("Dishwasher power exceeds 1,5 kilowatts.", 1.5, "kW"),
+        ("Dishwasher power over 1,500 watts.", 1500.0, "W"),
+        ("Standby power above 500 milliwatts.", 500.0, "mW"),
+        ("Dishwasher power above 2 megawatts.", 2.0, "MW"),
+        # No unit, an ambiguous one, or one that is not power: none stored.
+        ("Dishwasher power above 100.", 100.0, None),
+        ("Dishwasher power above 500 mW.", 500.0, None),
+        ("Dishwasher power above 100 VA.", 100.0, None),
+        ("Dishwasher power above 100 wh.", 100.0, None),
+        # More follows the unit: an energy, a rate, a density, or "with".
+        ("Dishwasher power above 100 watt-hours.", 100.0, None),
+        ("Dishwasher power above 5 kilowatt hours.", 5.0, None),
+        ("Dishwasher power above 2 kw/h.", 2.0, None),
+        ("Dishwasher power above 100 w/m2.", 100.0, None),
+        ("Dishwasher power above 100 w per square meter.", 100.0, None),
+        ("Dishwasher power above 1.5 w/ nobody home.", 1.5, None),
+        ("Dishwasher power above 100 w for 10 minutes.", 100.0, "W"),
+    ],
+)
+def test_a_power_threshold_keeps_the_unit_it_was_written_with(
+    summary: str, threshold: float, unit: str | None
+) -> None:
+    """Without it "100 W" was compared with a reading in kW (#957)."""
+    normalized = normalize_candidate(_power_candidate(summary))
+
+    assert normalized is not None
+    assert normalized.template_id == "sensor_threshold_condition"
+    assert normalized.params["threshold"] == threshold
+    assert normalized.params.get("threshold_unit") == unit
+
+
+def test_an_environmental_threshold_stores_no_power_unit() -> None:
+    """A number on a temperature sensor is never a power limit."""
+    normalized = normalize_candidate(
+        _crawlspace_candidate("Crawlspace temperature above 30 w.")
+    )
+
+    assert normalized is not None
+    assert "threshold_unit" not in normalized.params
+
+
+@pytest.mark.parametrize(
+    ("summary", "entity_ids"),
+    [
+        # The rule lands on the humidity sensor; "W" is not its unit.
+        (
+            "Washer above 100 W and humidity above 60.",
+            ["sensor.washer_power", "sensor.bath_humidity"],
+        ),
+        # An energy counter is not measured in watts.
+        ("Energy above 5 kW today.", ["sensor.dishwasher_energy"]),
+    ],
+)
+def test_the_unit_is_kept_only_for_a_power_sensor(
+    summary: str, entity_ids: list[str]
+) -> None:
+    """The unit belongs to the sensor the rule is on, not to the candidate."""
+    candidate = _power_candidate(summary)
+    candidate["pattern"] = "state"
+    candidate["evidence_paths"] = [
+        f"entities[entity_id={entity_id}].state" for entity_id in entity_ids
+    ]
+
+    normalized = normalize_candidate(candidate)
+
+    assert normalized is not None
+    assert normalized.template_id == "sensor_threshold_condition"
+    assert "threshold_unit" not in normalized.params
+
+
+@pytest.mark.parametrize(
+    ("summary", "extra_paths"),
+    [
+        # A temperature, illuminance or power sensor beside the motion sensor
+        # used to route to a baseline or time-of-day rule on that sensor.
+        (
+            "The hallway motion sensor stayed off while nobody is home.",
+            ("entities[entity_id=sensor.living_temperature].state",),
+        ),
+        (
+            "The hallway motion sensor stayed off while nobody is home.",
+            ("entities[entity_id=sensor.hallway_motion_illuminance].state",),
+        ),
+        (
+            "The hallway motion sensor stayed off while nobody is home.",
+            ("entities[entity_id=sensor.washer_power].state",),
+        ),
+        # An alarm and a door used to route to alarm_disarmed_open_entry.
+        (
+            (
+                "binary_sensor.hallway_motion stayed off at night while the alarm "
+                "is disarmed; front door contact included for context."
+            ),
+            (
+                "entities[entity_id=alarm_control_panel.house].state",
+                "entities[entity_id=binary_sensor.front_door].state",
+                "derived.is_night",
+            ),
+        ),
+        # A lock used to route to a lock-duration rule.
+        (
+            (
+                "binary_sensor.hallway_motion has been idle since midnight while the "
+                "alarm is disarmed and the front door lock is engaged."
+            ),
+            (
+                "entities[entity_id=alarm_control_panel.house].state",
+                "entities[entity_id=lock.front_door].state",
+                "derived.is_night",
+            ),
+        ),
+    ],
+)
+def test_issue_1166_inactivity_does_not_fall_through(
+    summary: str, extra_paths: tuple[str, ...]
+) -> None:
+    """An inactivity proposal on a motion sensor is refused, not re-routed."""
+    result = explain_normalize_candidate(
+        _issue_1162_candidate("Hallway quiet", summary, extra_paths)
+    )
+    assert result.normalized is None
+    assert result.reason_code == "unsupported_pattern"
+
+
+@pytest.mark.parametrize(
+    ("summary", "extra_paths", "template_id"),
+    [
+        (
+            "Motion sensor unavailable: it has not reported motion for 2 hours.",
+            (),
+            "unavailable_sensors",
+        ),
+        (
+            "Motion sensor battery low; the sensor has been inactive for 2 days.",
+            ("entities[entity_id=sensor.hallway_motion_battery].state",),
+            "low_battery_sensors",
+        ),
+    ],
+)
+def test_issue_1166_availability_and_battery_keep_their_rules(
+    summary: str, extra_paths: tuple[str, ...], template_id: str
+) -> None:
+    """Inactivity wording about an unavailable or low-battery sensor routes as on main."""
+    result = explain_normalize_candidate(
+        _issue_1162_candidate("Hallway sensor", summary, extra_paths)
+    )
+    assert result.normalized is not None
+    assert result.normalized.template_id == template_id
+
+
+def test_issue_1166_no_activity_baseline_maps_to_motion() -> None:
+    """'No activity' without a time span is a baseline, as on main."""
+    result = explain_normalize_candidate(
+        _issue_1162_candidate(
+            "Hallway motion while away",
+            "Normally there is no activity from the motion sensor while away, "
+            "so any motion is suspicious.",
+        )
+    )
+    assert result.normalized is not None
+    assert result.normalized.template_id == "motion_detected_while_away"
+
+
+@pytest.mark.parametrize(
+    ("title", "extra_path", "template_id"),
+    [
+        (
+            (
+                "Front door unlocked for 1 hour while away with no movement detected "
+                "inside."
+            ),
+            "entities[entity_id=lock.front_door].state",
+            "entity_state_duration",
+        ),
+        (
+            (
+                "Front door unlocked for 30 minutes while away; auto-lock automation "
+                "inactive."
+            ),
+            "entities[entity_id=lock.front_door].state",
+            "entity_state_duration",
+        ),
+        (
+            "Garage door open for 1 hour with no motion in the garage.",
+            "entities[entity_id=cover.garage_door].state",
+            "entity_state_duration",
+        ),
+    ],
+)
+def test_issue_1166_door_and_lock_proposals_beside_a_quiet_motion_sensor(
+    title: str, extra_path: str, template_id: str
+) -> None:
+    """
+    Main's #1163 wording alone keeps main's routing (#1167 round-4 review).
+
+    A lock or door proposal that mentions a quiet motion sensor is not an
+    inactivity proposal, so the early refusal does not take it.
+    """
+    result = explain_normalize_candidate(
+        _issue_1162_candidate(title, "", (extra_path,))
+    )
+    assert result.normalized is not None
+    assert result.normalized.template_id == template_id
+
+
+def test_issue_1241_unknown_person_camera_with_alarm_keeps_camera_route() -> None:
+    """Unknown-person camera proposals citing the alarm keep the camera route (#1241)."""
+    candidate = {
+        "candidate_id": "unknown_person_yard_alarm_home",
+        "title": "Unknown person detected in the yard at night while home",
+        "summary": "Unknown person seen on camera while the alarm is disarmed.",
+        "pattern": "unknown person on camera when alarm disarmed",
+        "suggested_type": "security",
+        "confidence_hint": 0.8,
+        "evidence_paths": [
+            "camera_activity[camera_entity_id=camera.yard].recognized_people",
+            "entities[entity_id=alarm_control_panel.home].state",
+            "derived.is_night",
+            "derived.anyone_home",
+        ],
+    }
+    normalized = normalize_candidate(candidate)
+    assert normalized is not None
+    assert normalized.template_id == "unknown_person_camera_when_home"
+    assert normalized.params == {"camera_entity_id": "camera.yard"}
+    rule = {
+        "rule_id": normalized.rule_id,
+        "template_id": normalized.template_id,
+        "params": normalized.params,
+    }
+    # The rule ignores the hour, so its "at night" proposal keys as the rule.
+    expected_key = (
+        "v1|subject=camera|predicate=unknown_person|night=any|home=1|scope=any|"
+        "entities=camera.yard"
+    )
+    assert candidate_semantic_key(candidate) == expected_key
+    assert rule_semantic_key(rule) == expected_key
+
+
+def test_issue_1241_unknown_person_without_presence_is_refused() -> None:
+    """Unknown-person proposals without home/away must refuse, not misroute (#1241)."""
+    motion_multi_cam = {
+        "candidate_id": "outdoor_motion_unknown_person_alarm",
+        "title": "Outdoor motion detected with unknown person while alarm is disarmed",
+        "summary": "Motion near cameras with an unrecognized person detected.",
+        "pattern": "motion and unknown person while alarm disarmed",
+        "suggested_type": "security",
+        "confidence_hint": 0.7,
+        "evidence_paths": [
+            "entities[entity_id=binary_sensor.driveway_motion].state",
+            "entities[entity_id=binary_sensor.porch_motion].state",
+            "entities[entity_id=binary_sensor.yard_motion].state",
+            "camera_activity[camera_entity_id=camera.driveway].last_activity",
+            "camera_activity[camera_entity_id=camera.porch].last_activity",
+            "entities[entity_id=alarm_control_panel.home].state",
+        ],
+    }
+    result_motion = explain_normalize_candidate(motion_multi_cam)
+    assert result_motion.normalized is None
+    assert result_motion.reason_code == "unsupported_pattern"
+
+    alarm_only = {
+        "candidate_id": "unknown_person_camera_alarm_any_presence",
+        "title": "Unknown person on camera while alarm is disarmed",
+        "summary": "An unrecognized person was detected while the alarm is disarmed.",
+        "pattern": "unknown person on camera and alarm disarmed",
+        "suggested_type": "security",
+        "confidence_hint": 0.7,
+        "evidence_paths": [
+            "camera_activity[camera_entity_id=camera.yard].recognized_people",
+            "entities[entity_id=alarm_control_panel.home].state",
+        ],
+    }
+    result_alarm = explain_normalize_candidate(alarm_only)
+    assert result_alarm.normalized is None
+    assert result_alarm.reason_code == "unsupported_pattern"
+
+
+def test_issue_1241_motion_without_camera_refuses_multiple_cameras() -> None:
+    """motion_without_camera_activity refuses proposals citing multiple cameras (#1241)."""
+    candidate = {
+        "candidate_id": "motion_without_multi_cameras",
+        "title": "Outdoor motion with idle cameras",
+        "summary": "Motion detected with no camera activity on either camera.",
+        "pattern": "motion without camera activity",
+        "suggested_type": "security",
+        "confidence_hint": 0.6,
+        "evidence_paths": [
+            "entities[entity_id=binary_sensor.driveway_motion].state",
+            "camera_activity[camera_entity_id=camera.driveway].last_activity",
+            "camera_activity[camera_entity_id=camera.porch].last_activity",
+        ],
+    }
+    result = explain_normalize_candidate(candidate)
+    assert result.normalized is None
+    assert result.reason_code == "unsupported_pattern"

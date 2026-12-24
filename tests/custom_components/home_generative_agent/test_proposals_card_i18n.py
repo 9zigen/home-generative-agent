@@ -59,6 +59,9 @@ _INNER_HTML_KEYS = {
     "template_recorded",
     "active",
     "inactive",
+    "threshold_only_night",
+    "threshold_only_away",
+    "threshold_only_home",
 }
 
 _NODE_STUB = r"""
@@ -212,3 +215,237 @@ def test_card_language_resolution_and_fallbacks() -> None:
         "Kumulativní senzor energie (celkem kWh), nemůže se stát pravidlem",
         "už aktivní",
     ]
+
+
+def _reading(**overrides: object) -> dict[str, object]:
+    reading: dict[str, object] = {
+        "sensor_entity_id": "sensor.crawlspace_temperature",
+        "sensor_name": "Crawlspace Temperature",
+        "threshold": 3.0,
+        "side": "below",
+        "unit": "°C",
+        "require_night": False,
+        "require_away": True,
+        "require_home": False,
+        "severity": "medium",
+    }
+    reading.update(overrides)
+    return reading
+
+
+def test_card_shows_a_threshold_rules_reading() -> None:
+    """A pending threshold proposal says what its rule will check (#1157)."""
+    out = _run_card(
+        {"language": "en"},
+        [
+            ("_thresholdRuleLine", [_reading()]),
+            (
+                "_thresholdRuleLine",
+                [_reading(side="above", threshold=35, unit=None, require_away=False)],
+            ),
+            ("_thresholdRuleLine", [_reading(require_night=True, sensor_name=None)]),
+            ("_thresholdRuleLine", [None]),
+            ("_thresholdRuleLine", [_reading(threshold="abc")]),
+            # Number(null) is 0; a missing threshold is not "above 0".
+            ("_thresholdRuleLine", [_reading(threshold=None)]),
+        ],
+    )
+    assert out["results"] == [
+        (
+            '<div class="rule">Alerts when Crawlspace Temperature '
+            "(sensor.crawlspace_temperature) is below 3 °C, only when nobody is home"
+            "</div>"
+        ),
+        (
+            '<div class="rule">Alerts when Crawlspace Temperature '
+            "(sensor.crawlspace_temperature) is above 35</div>"
+        ),
+        (
+            '<div class="rule">Alerts when sensor.crawlspace_temperature is below '
+            "3 °C, only at night, only when nobody is home</div>"
+        ),
+        "",
+        "",
+        "",
+    ]
+
+
+def test_card_threshold_reading_escapes_names_and_units() -> None:
+    """A sensor's name is user text and goes into innerHTML escaped."""
+    out = _run_card(
+        {"language": "cs"},
+        [
+            (
+                "_thresholdRuleLine",
+                [_reading(sensor_name="<img src=x onerror=alert(1)>", unit="<b>")],
+            )
+        ],
+    )
+    line = out["results"][0]
+    assert "<img" not in line
+    assert "<b>" not in line
+    assert "&lt;img src=x onerror=alert(1)&gt;" in line
+    assert "klesne pod" in line
+
+
+# ---------------------------------------------------------------------------
+# The card reads a candidate's camera as the server does (issue #1220)
+# ---------------------------------------------------------------------------
+
+_CAMERA_PATH_SETS: list[list[object]] = [
+    ["entities[entity_ids contains camera.porch].recognized_people"],
+    ["entities[entity_ids contains 'camera.porch'].state"],
+    ["entities[camera.porch].state"],
+    ["entities[entity_id=camera.porch].state"],
+    ["camera_activity[camera_entity_id=porch].last_activity"],
+    ["camera_activity[entity_id=camera.porch]"],
+    ["'entities[camera.porch].state'"],
+    ["  entities[ camera.porch ].state"],
+    ["derived.is_night", "entities[camera.garage].state", "entities[camera.porch]"],
+    # JS \s takes U+FEFF and Python \s does not: neither reader may.
+    [
+        "camera_activity[entity_id=﻿camera.porch].last_activity",
+        "camera_activity[entity_id=camera.garage].last_activity",
+    ],
+    ["﻿entities[camera.porch].state"],
+    ["\u0085entities[camera.porch].state"],
+    ["entities[31].state", "camera_activity[3].x", "entities[camera.porch.state]"],
+    ["entities[entity_id=sensor.camera_battery].state", None, 7],
+    [],
+    # Spellings seen in stored proposals (issue #1241).
+    ["camera_activity[last_activity for camera.porch]"],
+    ["camera_activity[entity_id camera.porch].recognized_people"],
+    ["camera_activity[camera_entity_id = camera.porch].last_activity"],
+    # Without the domain "for" names nothing certain.
+    ["camera_activity[last_activity for porch]"],
+]
+
+
+def test_card_reads_the_camera_as_the_server_does() -> None:
+    from custom_components.home_generative_agent.sentinel.evidence_paths import (  # noqa: PLC0415
+        camera_evidence_entity_ids,
+    )
+
+    out = _run_card(
+        {"language": "en"},
+        [("_cameraEvidenceEntityIds", [paths]) for paths in _CAMERA_PATH_SETS],
+    )
+    expected = [camera_evidence_entity_ids(paths) for paths in _CAMERA_PATH_SETS]
+    assert out["results"] == expected
+    assert expected[0] == ["camera.porch"]
+    assert expected[8] == ["camera.garage", "camera.porch"]
+    assert expected[9] == ["camera.garage"]
+    assert expected[-4:] == [["camera.porch"]] * 3 + [[]]
+
+
+def test_card_does_not_take_an_unknown_person_draft_for_a_motion_rule() -> None:
+    """
+    An unknown-person draft was hidden behind a motion-without-camera rule.
+
+    The server normalizes it to an unknown-person camera rule; inferring the
+    motion rule's ID made the pending filter drop it once that rule was
+    active (issue #1220 review).
+    """
+    paths = [
+        "entities[entity_id=binary_sensor.hall_motion].state",
+        "entities[camera.porch].state",
+        "not derived.anyone_home",
+    ]
+    out = _run_card(
+        {"language": "en"},
+        [
+            (
+                "_inferRuleIdFromCandidate",
+                [
+                    {
+                        "candidate_id": "c1",
+                        "title": "Unknown person motion while away",
+                        "summary": "An unknown person triggers motion.",
+                        "evidence_paths": paths,
+                    }
+                ],
+            ),
+            (
+                "_inferRuleIdFromCandidate",
+                [
+                    {
+                        "candidate_id": "c2",
+                        "title": "Motion with an idle camera",
+                        "summary": "Motion with no camera activity.",
+                        "evidence_paths": paths[:2],
+                    }
+                ],
+            ),
+        ],
+    )
+    assert out["results"] == [None, "motion_without_camera_camera_porch"]
+
+
+def test_card_keeps_the_plain_motion_rule_for_a_named_camera() -> None:
+    """Only a camera_activity path takes away-motion to the camera rule."""
+    from custom_components.home_generative_agent.sentinel.evidence_paths import (  # noqa: PLC0415
+        cites_camera_activity,
+    )
+
+    def candidate(camera_path: str) -> dict[str, object]:
+        return {
+            "candidate_id": "hall_motion_away",
+            "title": "Motion while away",
+            "summary": "Motion detected in the hall when nobody is home.",
+            "evidence_paths": [
+                "entities[entity_id=binary_sensor.hall_motion].state",
+                "not derived.anyone_home",
+                camera_path,
+            ],
+        }
+
+    named = "entities[entity_ids contains camera.porch].snapshot_summary"
+    activity = "camera_activity[camera_entity_id=camera.porch].last_activity"
+    out = _run_card(
+        {"language": "en"},
+        [
+            ("_inferRuleIdFromCandidate", [candidate(named)]),
+            ("_inferRuleIdFromCandidate", [candidate(activity)]),
+            *[("_citesCameraActivity", [paths]) for paths in _CAMERA_PATH_SETS],
+        ],
+    )
+    assert out["results"][:2] == [
+        "motion_detected_while_away",
+        "motion_without_camera_camera_porch",
+    ]
+    assert out["results"][2:] == [
+        cites_camera_activity(paths) for paths in _CAMERA_PATH_SETS
+    ]
+
+
+def test_card_refuses_unknown_person_any_presence_and_multi_camera_motion() -> None:
+    """Proposals card returns null for #1241 unknown-person and multi-camera drafts."""
+    unknown_any_presence = {
+        "candidate_id": "outdoor_motion_unknown_person_alarm",
+        "title": "Outdoor motion detected with unknown person while alarm is disarmed",
+        "summary": "Motion near cameras with an unrecognized person.",
+        "evidence_paths": [
+            "entities[entity_id=binary_sensor.driveway_motion].state",
+            "camera_activity[camera_entity_id=camera.driveway].last_activity",
+            "camera_activity[camera_entity_id=camera.porch].last_activity",
+            "entities[entity_id=alarm_control_panel.home].state",
+        ],
+    }
+    multi_camera_motion = {
+        "candidate_id": "motion_multi_cam",
+        "title": "Outdoor motion with idle cameras",
+        "summary": "Motion with no camera activity.",
+        "evidence_paths": [
+            "entities[entity_id=binary_sensor.driveway_motion].state",
+            "camera_activity[camera_entity_id=camera.driveway].last_activity",
+            "camera_activity[camera_entity_id=camera.porch].last_activity",
+        ],
+    }
+    out = _run_card(
+        {"language": "en"},
+        [
+            ("_inferRuleIdFromCandidate", [unknown_any_presence]),
+            ("_inferRuleIdFromCandidate", [multi_camera_motion]),
+        ],
+    )
+    assert out["results"] == [None, None]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -61,7 +62,7 @@ from homeassistant.util.ssl import SSL_ALPN_HTTP11, client_context
 from langchain_core.runnables import ConfigurableField
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_ollama import ChatOllama, OllamaEmbeddings
-from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_openai import OpenAIEmbeddings
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.store.base import (
@@ -112,6 +113,7 @@ from .const import (
     CONF_FEATURE_MODEL_NAME,
     CONF_FEATURE_MODEL_REASONING,
     CONF_FEATURE_MODEL_TEMPERATURE,
+    CONF_FEATURE_PROVIDER_DEPLOYMENT,
     CONF_GEMINI_API_KEY,
     CONF_GEMINI_CHAT_MODEL,
     CONF_GEMINI_EMBEDDING_MODEL,
@@ -124,6 +126,7 @@ from .const import (
     CONF_OLLAMA_CHAT_KEEPALIVE,
     CONF_OLLAMA_CHAT_MODEL,
     CONF_OLLAMA_CHAT_URL,
+    CONF_OLLAMA_EMBEDDING_KEEPALIVE,
     CONF_OLLAMA_EMBEDDING_MODEL,
     CONF_OLLAMA_REASONING,
     CONF_OLLAMA_SENTINEL_CONTEXT_SIZE,
@@ -191,9 +194,13 @@ from .const import (
     FALLBACK_CIRCUIT_BREAKER_WINDOW_SECONDS,
     FEATURE_CATEGORY_MAP,
     FEATURE_NAMES,
+    FORMER_OLLAMA_MODELS,
     HGA_CARD_STATIC_PATH,
     HGA_CARD_STATIC_PATH_LEGACY,
     HGA_FRONTEND_CARDS,
+    KEEPALIVE_MAX_SECONDS,
+    KEEPALIVE_SENTINEL,
+    LOW_BATTERY_SENSORS_TEMPLATE,
     MODEL_CATEGORY_SPECS,
     NO_DATABASE_ENROLL_MESSAGE,
     NO_DATABASE_REMEDIATION,
@@ -286,7 +293,11 @@ from .const import (
     VLM_REPEAT_PENALTY,
     VLM_TOP_P,
 )
-from .core.anthropic_client import SharedClientChatAnthropic, async_prime_async_client
+from .core.anthropic_client import (
+    SharedClientChatAnthropic,
+    async_prime_async_client,
+    thinking_off_configurable,
+)
 from .core.caption_store import CaptionPruner, async_backfill_caption_cameras
 from .core.database_guard import (
     async_check_database_reachable,
@@ -297,6 +308,10 @@ from .core.database_guard import (
     is_setup_retryable,
 )
 from .core.db_utils import db_client_keepalives, parse_postgres_uri
+from .core.discovery_guard import (
+    async_clear_discovery_issue,
+    async_clear_triage_issue,
+)
 from .core.embedding_model_guard import (
     async_clear_ollama_embedding_model_issue,
     async_sync_ollama_embedding_model_issue,
@@ -350,7 +365,7 @@ from .core.fallback import (
     _safe_err_summary,
 )
 from .core.lifecycle import (
-    async_watch_database_deletion,
+    async_watch_subentry_deletion,
     defer_start_until_hass_started,
 )
 from .core.llm_api_guard import (
@@ -359,7 +374,13 @@ from .core.llm_api_guard import (
 )
 from .core.memories import register_memory_services
 from .core.migrations import migrate_person_gallery
-from .core.openai_client import StatelessReasoningChatOpenAI
+from .core.model_provider_guard import (
+    async_clear_feature_held_local_issue,
+    async_clear_model_provider_issue,
+    async_sync_feature_held_local_issue,
+    async_sync_model_provider_issue,
+)
+from .core.openai_client import CompatibleChatOpenAI, StatelessReasoningChatOpenAI
 from .core.openai_preload import preload_openai_resources
 from .core.person_gallery import PersonGalleryDAO
 from .core.pipeline_guard import async_clear_pin_pipeline_issue
@@ -370,12 +391,20 @@ from .core.provider_recheck import (
     endpoint_label,
 )
 from .core.provider_stall import ProviderStallTracker
+from .core.retired_model_guard import (
+    async_clear_retired_model_issue,
+    async_setup_retired_model_issue,
+)
+from .core.rule_sensor_guard import async_clear_rule_cannot_fire_issue
 from .core.runtime import HGAConfigEntry, HGAData
 from .core.subentry_resolver import (
     KEYED_PROVIDER_TYPES,
     build_database_uri_from_entry,
     build_model_deployments,
     chosen_fallback_ids,
+    configured_sentinel_model,
+    get_model_provider_subentries,
+    held_local_features,
     legacy_feature_configs,
     legacy_model_provider_configs,
     provider_credential,
@@ -383,20 +412,24 @@ from .core.subentry_resolver import (
     resolve_model_provider_configs,
     resolve_runtime_options,
     split_embedding_chain,
+    unnamed_ollama_categories,
     with_implied_capabilities,
 )
 from .core.utils import (
     CANCEL_ATTEMPTS,
     CANCEL_WAIT_S,
     anthropic_healthy,
+    async_load_ollama_thinking,
     builds_differ,
     cancel_and_wait,
     configured_ollama_urls,
+    default_ollama_model,
     dispatch_on_loop,
     ensure_http_url,
     gate_server_for_url,
     gemini_healthy,
     gemini_sampling_configurable,
+    gemini_served_model,
     generate_embeddings,
     is_edge_deployment,
     make_gated_probe_runner,
@@ -438,16 +471,18 @@ from .sentinel.discovery_semantic import (
 )
 from .sentinel.discovery_store import DiscoveryStore
 from .sentinel.dynamic_rules import evaluate_dynamic_rule
-from .sentinel.engine import SentinelEngine
+from .sentinel.engine import SentinelEngine, forget_entry, pending_prompt_ttl_from
 from .sentinel.evidence_paths import (
     NETWORK_POSTURE_ALERT_VALUE,
     NETWORK_POSTURE_STATIC_RULES,
+    candidate_pattern_prose,
     network_posture_expected,
     network_posture_keys,
 )
 from .sentinel.network_audit import empty_report as empty_network_audit_report
 from .sentinel.network_inventory import NetworkInventory
 from .sentinel.notifier import SentinelNotifier
+from .sentinel.power_units import is_power_unit
 from .sentinel.proposal_store import ProposalStore
 from .sentinel.proposal_templates import explain_normalize_candidate
 from .sentinel.pseudonymizer import (
@@ -470,7 +505,9 @@ if TYPE_CHECKING:
     from langchain_core.runnables.base import RunnableSerializable
     from psycopg import AsyncConnection
 
-    from .core.subentry_types import ModelProviderConfig
+    from .core.subentry_types import FeatureConfig, ModelProviderConfig
+    from .sentinel.models import AnomalyFinding
+    from .sentinel.proposal_templates import NormalizedRule
 
 LOGGER = logging.getLogger(__name__)
 
@@ -486,7 +523,7 @@ async def async_setup(hass: HomeAssistant, _config: ConfigType) -> bool:
     hass.data.setdefault(DOMAIN, {})
     # Watches every entry of the domain, including one whose setup attempts
     # all fail and so never registers a listener of its own (#870, #883).
-    async_watch_database_deletion(hass)
+    async_watch_subentry_deletion(hass)
     # Here and not in entry setup, so the cards load when an entry's setup
     # fails early (database or provider unreachable). A dashboard would
     # otherwise show "Custom element doesn't exist" with nothing in the log
@@ -639,6 +676,16 @@ def _rule_entity_ids(params: dict[str, Any]) -> list[str]:
     return sorted(set(entity_ids))
 
 
+def _rule_devices(params: dict[str, Any]) -> set[str]:
+    """Return every device a rule names, the plain ``entity_id`` included."""
+    devices = set(_rule_entity_ids(params))
+    # The statistical and duration templates name their one device this way.
+    plain_entity_id = params.get("entity_id")
+    if isinstance(plain_entity_id, str) and plain_entity_id:
+        devices.add(plain_entity_id)
+    return devices
+
+
 def _candidate_entity_ids(candidate: dict[str, Any]) -> list[str]:
     explain = explain_normalize_candidate(candidate)
     normalized = explain.normalized
@@ -704,7 +751,7 @@ def _covered_builtin_rule_for_candidate(
         [
             str(candidate.get("title", "")),
             str(candidate.get("summary", "")),
-            str(candidate.get("pattern", "")),
+            candidate_pattern_prose(candidate),
             str(candidate.get("suggested_type", "")),
         ]
     ).lower()
@@ -795,7 +842,8 @@ async def _trigger_sentinel_discovery(entry: HGAConfigEntry) -> dict[str, Any]:
         return {"status": "unavailable"}
     started = await discovery_engine.async_run_now()
     if started:
-        return {"status": "ok"}
+        # "ok" says the cycle ran; the outcome, whether it got anywhere (#1173).
+        return {"status": "ok", "outcome": discovery_engine.last_outcome}
     # A stopped engine (a reload or shutdown in progress) is not busy (#986).
     return {"status": "unavailable" if discovery_engine.stopped else "busy"}
 
@@ -977,7 +1025,7 @@ async def _validate_low_battery_params(
     """
     battery_sensor_ids = (
         normalized.params.get("sensor_entity_ids")
-        if normalized.template_id == "low_battery_sensors"
+        if normalized.template_id == LOW_BATTERY_SENSORS_TEMPLATE
         else None
     )
     if (
@@ -1053,6 +1101,190 @@ async def _validate_low_battery_params(
             },
         )
     return normalized, None
+
+
+# With no reading to go by, a sensor of one of these classes is taken to
+# hold no number.
+_NON_NUMERIC_SENSOR_CLASSES = frozenset({"date", "enum", "timestamp"})
+
+# The param that names the one sensor each numeric template reads.
+_NUMERIC_SENSOR_PARAM_BY_TEMPLATE: dict[str, str] = {
+    "baseline_deviation": "entity_id",
+    "time_of_day_anomaly": "entity_id",
+    "sensor_threshold_condition": "sensor_entity_id",
+}
+
+
+def _is_numeric_like_state(state: Any) -> bool:
+    """
+    Return True when a live state can be read as a number.
+
+    The baseline and threshold evaluators skip a state they cannot read as a
+    number, so a rule on a text sensor would never fire. Whatever parses as
+    a number passes, as the evaluators read it whatever the sensor's class,
+    and so does "nan": a real sensor reports it for a moment. An unavailable
+    or unknown sensor passes too, as it may only be offline, unless its
+    class says it holds no number.
+    """
+    value = getattr(state, "state", None)
+    if value in ("unavailable", "unknown"):
+        attributes = getattr(state, "attributes", {}) or {}
+        device_class = attributes.get("device_class")
+        return not (
+            isinstance(device_class, str)
+            and device_class in _NON_NUMERIC_SENSOR_CLASSES
+        )
+    try:
+        float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+async def _validate_numeric_sensor_params(  # noqa: PLR0913
+    *,
+    hass: HomeAssistant | None,
+    proposal_store: Any,
+    candidate_id: str,
+    notes: str,
+    normalized: Any,
+    already_approved: bool = False,
+) -> dict[str, Any] | None:
+    """
+    Live-validate the sensor of a baseline or threshold rule (issue #1198).
+
+    The sensor ID is whatever the model cited. A made-up ID, or a sensor
+    whose state is text, would register a rule that never fires while it is
+    listed as coverage and its key holds back the same proposal. Returns the
+    error response when the approval is refused, else None.
+
+    A proposal approved before (*already_approved*) keeps its record: its
+    rule is still registered, and a record turned "unsupported" is removed
+    after 30 days.
+    """
+    param = _NUMERIC_SENSOR_PARAM_BY_TEMPLATE.get(normalized.template_id)
+    entity_id = normalized.params.get(param) if param else None
+    if hass is None or not isinstance(entity_id, str) or not entity_id:
+        return None
+    state = hass.states.get(entity_id)
+    if state is None:
+        reason_code = "entities_unresolved"
+    elif not _is_numeric_like_state(state):
+        reason_code = "not_numeric_sensor"
+    else:
+        return None
+    LOGGER.info(
+        "Proposal approval rejected for candidate %s: %s rule needs a numeric "
+        "sensor (%s: %s)",
+        candidate_id,
+        normalized.template_id,
+        reason_code,
+        entity_id,
+    )
+    return await _refuse_unresolved_entity(
+        proposal_store=proposal_store,
+        candidate_id=candidate_id,
+        notes=notes,
+        reason_code=reason_code,
+        entity_id=entity_id,
+        already_approved=already_approved,
+    )
+
+
+async def _refuse_unresolved_entity(  # noqa: PLR0913
+    *,
+    proposal_store: Any,
+    candidate_id: str,
+    notes: str,
+    reason_code: str,
+    entity_id: str,
+    already_approved: bool,
+) -> dict[str, Any]:
+    """Mark a proposal unsupported over one entity, and return the response."""
+    if not already_approved:
+        await proposal_store.async_update_status(
+            candidate_id,
+            "unsupported",
+            notes,
+            extra={
+                "normalization_reason": reason_code,
+                "unresolved_entity_ids": [entity_id],
+            },
+        )
+    return {
+        "status": "unsupported",
+        "candidate_id": candidate_id,
+        "reason_code": reason_code,
+        "details": {"unresolved_entity_ids": [entity_id]},
+    }
+
+
+# The templates whose rule reads one named camera.
+_CAMERA_PARAM_TEMPLATES = frozenset(
+    {
+        "motion_without_camera_activity",
+        "unknown_person_camera_no_home",
+        "unknown_person_camera_when_home",
+    }
+)
+
+
+async def _validate_camera_param(  # noqa: PLR0913
+    *,
+    hass: HomeAssistant | None,
+    proposal_store: Any,
+    candidate_id: str,
+    notes: str,
+    normalized: Any,
+    already_approved: bool = False,
+) -> dict[str, Any] | None:
+    """
+    Live-validate the camera of a camera rule (issue #1220).
+
+    The camera ID is whatever the model cited. A rule on a camera that does
+    not exist never fires, while it is listed as coverage and its key holds
+    back the same proposal. An unavailable camera still has a state and
+    passes. A rule for any camera names none and is not checked. Returns the
+    error response when the approval is refused, else None.
+    """
+    if normalized.template_id not in _CAMERA_PARAM_TEMPLATES:
+        return None
+    camera_id = normalized.params.get("camera_entity_id")
+    if hass is None or not isinstance(camera_id, str) or not camera_id:
+        return None
+    if hass.states.get(camera_id) is not None:
+        return None
+    LOGGER.info(
+        "Proposal approval rejected for candidate %s: %s rule names a camera "
+        "that does not exist (%s)",
+        candidate_id,
+        normalized.template_id,
+        camera_id,
+    )
+    return await _refuse_unresolved_entity(
+        proposal_store=proposal_store,
+        candidate_id=candidate_id,
+        notes=notes,
+        reason_code="entities_unresolved",
+        entity_id=camera_id,
+        already_approved=already_approved,
+    )
+
+
+async def _forget_snooze(entry: HGAConfigEntry, rule_id: str) -> None:
+    """
+    Drop a snooze held under *rule_id*, for a rule that was just replaced.
+
+    A snooze is kept by finding type, which for an approved rule is its id.
+    The user silenced the old rule; the one they just approved in its place
+    is another rule, and inheriting the snooze would keep it silent for good.
+    """
+    suppression = getattr(entry.runtime_data, "suppression", None)
+    if suppression is None:
+        return
+    if suppression.state.snoozed_until.pop(rule_id, None) is not None:
+        await suppression.async_save()
+        LOGGER.info("Snooze of replaced rule %s cleared.", rule_id)
 
 
 async def _approve_rule_proposal(  # noqa: PLR0911, PLR0912, PLR0915
@@ -1202,6 +1434,28 @@ async def _approve_rule_proposal(  # noqa: PLR0911, PLR0912, PLR0915
     )
     if battery_error is not None:
         return battery_error
+    # A baseline or threshold rule reads one sensor the model named (#1198).
+    numeric_error = await _validate_numeric_sensor_params(
+        hass=hass,
+        proposal_store=proposal_store,
+        candidate_id=candidate_id,
+        notes=notes,
+        normalized=normalized,
+        already_approved=(record or {}).get("status") == "approved",
+    )
+    if numeric_error is not None:
+        return numeric_error
+    # A camera rule reads the one camera the model named (#1220).
+    camera_error = await _validate_camera_param(
+        hass=hass,
+        proposal_store=proposal_store,
+        candidate_id=candidate_id,
+        notes=notes,
+        normalized=normalized,
+        already_approved=(record or {}).get("status") == "approved",
+    )
+    if camera_error is not None:
+        return camera_error
     # Same-template any-of superset coverage: the key-based check above uses
     # exact entity-set equality, so an existing [kitchen, hall] rule does not
     # cover a kitchen-only candidate there — yet it already alerts on every
@@ -1276,32 +1530,57 @@ async def _approve_rule_proposal(  # noqa: PLR0911, PLR0912, PLR0915
         }
 
     existing_rule = rule_registry.find_rule(normalized.rule_id)
+    replaced_template = ""
     if existing_rule is not None:
+        existing_template = str(existing_rule.get("template_id") or "")
         overlapping_entities = sorted(
-            set(_rule_entity_ids(normalized.params)).intersection(
-                _rule_entity_ids(existing_rule.get("params") or {})
+            _rule_devices(existing_rule.get("params") or {}).intersection(
+                _rule_devices(normalized.params)
             )
         )
-        await proposal_store.async_update_status(
-            candidate_id,
-            "covered_by_existing_rule",
-            notes,
-            extra={
-                "covered_rule_id": normalized.rule_id,
+        # Another kind of rule about the same device is the same idea read
+        # differently; with no device in common the shared id is a
+        # coincidence of two model-written slugs, and the old rule stands.
+        if existing_template == normalized.template_id or not overlapping_entities:
+            await proposal_store.async_update_status(
+                candidate_id,
+                "covered_by_existing_rule",
+                notes,
+                extra={
+                    "covered_rule_id": normalized.rule_id,
+                    "overlapping_entity_ids": overlapping_entities,
+                },
+            )
+            return {
+                "status": "covered_by_existing_rule",
+                "candidate_id": candidate_id,
+                "rule_id": normalized.rule_id,
                 "overlapping_entity_ids": overlapping_entities,
-            },
+            }
+        # The rule under this id is of another kind: the proposal reads
+        # differently now than when it was approved (a "drops below 3" rule
+        # registered as an unusual-value rule before #958). The user is
+        # approving the proposal as it reads today, so it takes the place of
+        # the old rule; calling the old one a cover would leave them with a
+        # rule that does something else.
+        replaced_template = existing_template
+        LOGGER.info(
+            "Approved proposal %s replaces rule %s: %s becomes %s.",
+            candidate_id,
+            normalized.rule_id,
+            existing_template or "unknown template",
+            normalized.template_id,
         )
-        return {
-            "status": "covered_by_existing_rule",
-            "candidate_id": candidate_id,
-            "rule_id": normalized.rule_id,
-            "overlapping_entity_ids": overlapping_entities,
-        }
 
     rule_spec = normalized.as_dict()
     rule_spec["created_at"] = dt_util.utcnow().isoformat()
     rule_spec["source_candidate_id"] = candidate_id
-    added = await rule_registry.async_add_rule(rule_spec)
+    if replaced_template:
+        added = await rule_registry.async_replace_rule(rule_spec)
+        if added:
+            await _forget_snooze(entry, str(rule_spec["rule_id"]))
+    else:
+        added = await rule_registry.async_add_rule(rule_spec)
     await proposal_store.async_update_status(
         candidate_id,
         "approved",
@@ -1312,11 +1591,14 @@ async def _approve_rule_proposal(  # noqa: PLR0911, PLR0912, PLR0915
         sentinel = entry.runtime_data.sentinel
         if sentinel is not None:
             await sentinel.async_run_now()
-        return {
+        result = {
             "status": "ok",
             "candidate_id": candidate_id,
             "rule_id": rule_spec["rule_id"],
         }
+        if replaced_template:
+            result["replaced_template_id"] = replaced_template
+        return result
 
     await proposal_store.async_update_status(
         candidate_id,
@@ -1329,6 +1611,101 @@ async def _approve_rule_proposal(  # noqa: PLR0911, PLR0912, PLR0915
         "candidate_id": candidate_id,
         "rule_id": rule_spec["rule_id"],
     }
+
+
+def _threshold_rule_reading(
+    hass: HomeAssistant, normalized: NormalizedRule
+) -> dict[str, Any] | None:
+    """
+    Return what a threshold rule will check, for the card and preview (#1157).
+
+    The normalizer reads the number and the side from the proposal's prose,
+    which can be misread ("below 5 or above 30" gives a high-side rule at
+    30). Shown before approval, a wrong reading can be caught. None for any
+    other template.
+    """
+    if normalized.template_id != "sensor_threshold_condition":
+        return None
+    params = normalized.params
+    sensor_id = str(params.get("sensor_entity_id") or "")
+    state = hass.states.get(sensor_id) if sensor_id else None
+    threshold = params.get("threshold")
+    if not isinstance(threshold, (int, float)) or not math.isfinite(threshold):
+        # The rule could never fire, and JSON would show the number as null.
+        return None
+    sensor_unit = (
+        state.attributes.get("unit_of_measurement") if state is not None else None
+    )
+    # As the evaluator compares (#957): in the threshold's power unit only when
+    # the sensor reports a power unit, otherwise number against number in the
+    # sensor's own unit.
+    threshold_unit = params.get("threshold_unit")
+    unit = (
+        threshold_unit
+        if threshold_unit and (state is None or is_power_unit(sensor_unit))
+        else sensor_unit
+    )
+    return {
+        "sensor_entity_id": sensor_id,
+        "sensor_name": state.name if state is not None else None,
+        "threshold": threshold,
+        "side": "below" if params.get("below") is True else "above",
+        "unit": unit if isinstance(unit, str) and unit else None,
+        "require_night": bool(params.get("require_night")),
+        "require_away": bool(params.get("require_away")),
+        "require_home": bool(params.get("require_home")),
+        "severity": normalized.severity,
+    }
+
+
+def _pending_draft_threshold_reading(
+    hass: HomeAssistant, record: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """
+    Return a pending draft's threshold reading, as approval would read it.
+
+    Only a draft awaiting a decision (the card shows a record with no status
+    as one). A stored record the normalizer cannot read gets no reading: it
+    must not take the whole list down with it, as before #1157 it could fail
+    only its own approval.
+    """
+    if record.get("status") not in {None, "draft"}:
+        return None
+    candidate = record.get("candidate")
+    if not isinstance(candidate, dict) or not candidate:
+        return None
+    try:
+        # The same reading approval makes: sanitized, then normalized.
+        sanitized = sanitize_environmental_candidate(candidate)
+        normalized = explain_normalize_candidate(
+            sanitized if sanitized is not None else candidate
+        ).normalized
+        return None if normalized is None else _threshold_rule_reading(hass, normalized)
+    except Exception:
+        LOGGER.debug(
+            "No threshold reading for proposal %s",
+            record.get("candidate_id"),
+            exc_info=True,
+        )
+        return None
+
+
+def _proposal_records_for_display(
+    hass: HomeAssistant, records: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """
+    Return proposal records, each pending threshold draft with its reading.
+
+    Worked out on each read, not stored, since approval reads it afresh too;
+    the stored records are not changed (#1157).
+    """
+    shown: list[dict[str, Any]] = []
+    for record in records:
+        reading = _pending_draft_threshold_reading(hass, record)
+        shown.append(
+            record if reading is None else {**record, "threshold_rule": reading}
+        )
+    return shown
 
 
 async def _preview_rule_proposal(
@@ -1374,6 +1751,12 @@ async def _preview_rule_proposal(
         "candidate_id": candidate_id,
         "rule_id": normalized.rule_id,
         "template_id": normalized.template_id,
+        "severity": normalized.severity,
+        **(
+            {"threshold_rule": reading}
+            if (reading := _threshold_rule_reading(hass, normalized)) is not None
+            else {}
+        ),
         "would_trigger": bool(findings),
         "matching_entity_ids": matching_entity_ids,
         "findings": [finding.as_dict() for finding in findings],
@@ -1631,11 +2014,18 @@ async def _read_enroll_image_bytes(hass: HomeAssistant, file_ref: str) -> bytes:
         return await f.read()
 
 
+def _ollama_default_varies(category: str | None, provider_type: str) -> bool:
+    """Return True where default_ollama_model chooses between two defaults."""
+    return provider_type == "ollama" and category in FORMER_OLLAMA_MODELS
+
+
 def _default_model_data(category: str, provider_type: str) -> dict[str, Any]:
     spec = MODEL_CATEGORY_SPECS.get(category, {})
     model_data: dict[str, Any] = {}
     model_name = spec.get("recommended_models", {}).get(provider_type)
-    if model_name:
+    # Which Ollama default runs depends on what the server has, which is not
+    # known yet. Left unsaved, setup picks it each time (#1107).
+    if model_name and not _ollama_default_varies(category, provider_type):
         model_data[CONF_FEATURE_MODEL_NAME] = model_name
     temp = spec.get("recommended_temperature")
     if temp is not None:
@@ -1676,6 +2066,53 @@ def _ensure_default_feature_subentries(hass: HomeAssistant, entry: ConfigEntry) 
             data=MappingProxyType(payload),
         )
         hass.config_entries.async_add_subentry(entry, subentry)
+
+
+def _remember_feature_provider_deployments(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> None:
+    """
+    Save on each feature whether its assigned Model Provider is local or cloud.
+
+    Once the provider is deleted nothing else says which it was, and a feature
+    that ran on a local one must not be moved to a cloud one on its own
+    (#1216). Written here and not by the forms: every save of a feature or a
+    provider reloads the entry, so setup sees each change, and a feature saved
+    by an earlier version gets its record at the first start. A feature whose
+    provider is already gone keeps what was recorded.
+    """
+    providers = get_model_provider_subentries(None, entry)
+    for subentry in list(entry.subentries.values()):
+        if subentry.subentry_type != SUBENTRY_TYPE_FEATURE:
+            continue
+        provider = providers.get(str(subentry.data.get("model_provider_id") or ""))
+        if provider is None or (
+            subentry.data.get(CONF_FEATURE_PROVIDER_DEPLOYMENT) == provider.deployment
+        ):
+            continue
+        data = dict(subentry.data)
+        data[CONF_FEATURE_PROVIDER_DEPLOYMENT] = provider.deployment
+        hass.config_entries.async_update_subentry(  # type: ignore[attr-defined]
+            entry, subentry, data=MappingProxyType(data), title=subentry.title
+        )
+
+
+def _sync_held_local_issue(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> dict[str, FeatureConfig]:
+    """Raise or clear the stopped-features issue; return the held features."""
+    held_local = held_local_features(entry)
+    async_sync_feature_held_local_issue(
+        hass,
+        entry.entry_id,
+        features={
+            feature.feature_type: FEATURE_NAMES.get(
+                feature.feature_type, feature.feature_type
+            )
+            for feature in held_local.values()
+        },
+    )
+    return held_local
 
 
 def _assign_first_provider_if_needed(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -1852,6 +2289,10 @@ _ACCOUNT_MODEL_PREFIXES = ("ft:", "tunedModels/")
 
 class NullChat:
     """Non-throwing fallback implementing common chat model methods."""
+
+    # Sentinel discovery reads this: a placeholder never proposes anything,
+    # and its reply must not read as a model's empty one (#1173).
+    is_null_model = True
 
     async def ainvoke(self, _input: Any, _config: Any = None, **_kw: Any) -> str:
         """Return a placeholder response."""
@@ -2349,6 +2790,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
     _utils_mod._uncontended = False  # noqa: SLF001
     _utils_mod._gate_generation += 1  # noqa: SLF001
     _utils_mod._sentinel_last_call_end = 0.0  # noqa: SLF001
+    _utils_mod.reset_reasoning_despite_off_warnings()
     _utils_mod._sentinel_last_defer = 0.0  # noqa: SLF001
     _utils_mod._video_active_count = 0  # noqa: SLF001
     _utils_mod._video_idle.set()  # noqa: SLF001
@@ -2364,6 +2806,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
     register_memory_services(hass, entry, _register_entry_service)
     _ensure_default_feature_subentries(hass, entry)
     _assign_first_provider_if_needed(hass, entry)
+    _remember_feature_provider_deployments(hass, entry)
+
+    # Setup saved the default model into each feature, so an install made
+    # before #1108 still runs gpt-5 / gpt-5-nano after OpenAI shuts them down;
+    # nothing else tells the user which feature to change (#1110). TTS
+    # providers get their own issue: every OpenAI speech model shuts down on
+    # 2027-01-06 with no replacement the TTS platform can call. Synced first,
+    # from saved settings alone (no network), so a reload whose setup fails
+    # later (database down) still drops a line for a model the user has
+    # changed. While the entry is up, a timer re-checks at each shutdown date
+    # and a deleted subentry (which reloads nothing) re-checks at once. It
+    # only reports, so a fault in it must never fail setup.
+    try:
+        async_setup_retired_model_issue(hass, entry)
+    except Exception:
+        LOGGER.exception("Could not check features for retired OpenAI models")
+
+    # Cleared before anything can fail: a provider added while the database
+    # is down must not leave the notice saying there is none (#1118). It is
+    # raised at the end of setup, and kept across a reload for its dismissal.
+    if resolve_model_provider_configs(entry, {}):
+        async_sync_model_provider_issue(hass, entry.entry_id, provider_missing=False)
+
+    # Features that run nothing because their local provider was deleted and
+    # only a cloud one could take over (#1216). From saved settings alone, so
+    # it is raised and cleared here, before anything can fail; a reload keeps
+    # the user's dismissal.
+    _sync_held_local_issue(hass, entry)
 
     db_uri = build_database_uri_from_entry(entry)
 
@@ -2384,8 +2854,38 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
     options = resolve_runtime_options(entry)
     conf = dict(options)
     providers = resolve_model_provider_configs(entry, options)
+    if not providers:
+        LOGGER.warning(
+            "No Model Provider is configured for this entry, so no chat, "
+            "vision or embedding model runs: the conversation agent cannot "
+            "answer, cameras are not analysed and Sentinel's model steps are "
+            "off. Add one under "
+            "Settings → Devices & services → Home Generative Agent → Model "
+            "Provider.",
+        )
     model_deployments = build_model_deployments(entry, providers, options)
     fallback_chains = resolve_fallback_chains(entry, providers, options)
+    # Read again here, with the providers and chains: nothing is awaited in
+    # between, so a provider deleted while the database was being checked
+    # cannot leave the held features and the chains disagreeing (#1216).
+    held_local = _sync_held_local_issue(hass, entry)
+    # A category no provider serves has no chain, and the model setup would
+    # build for it comes from the options' defaults: an Ollama server at the
+    # default address, if one answers there, or whatever provider type
+    # pre-subentry settings still name. Nobody chose either for it, so it
+    # runs nothing. That is every feature held local, and a category nothing
+    # can serve at all.
+    unserved = {
+        category
+        for category in ("chat", "vlm", "summarization", "embedding")
+        if category not in fallback_chains
+    }
+    if "chat" in unserved:
+        # The conversation graph counts tokens with the chat provider type in
+        # the options before it calls the model, and a leftover "gemini"
+        # there sends the history to Google's countTokens. Ollama's count is
+        # made locally.
+        options[CONF_CHAT_MODEL_PROVIDER] = "ollama"
     # The store holds one model's vectors, so an embedding fallback is left
     # out of the chain unless it is another Ollama server behind an Ollama
     # primary, whose build is checked (#751, #853).
@@ -2756,7 +3256,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
 
     # Health checks (fast, non-fatal)
     health_timeout = 2.0
-    ollama_urls = configured_ollama_urls(conf, fallback=base_ollama_url)
+    # With no Model Provider there is no server to check: the default URL is
+    # nobody's choice, and one that answered there would be used (#1118).
+    ollama_urls = (
+        configured_ollama_urls(conf, fallback=base_ollama_url) if providers else []
+    )
     # Only each category's head provider reaches the options, so an Ollama
     # provider used only as a fallback would never be checked or built at its
     # own URL, leaving its chain empty (issue #749). A head runs at its
@@ -2778,6 +3282,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
             )
         )
         ollama_health = dict(zip(ollama_urls, ollama_results, strict=False))
+    # Before any model is configured: reasoning_field reads what this learns.
+    await async_load_ollama_thinking(
+        hass, [url for url, healthy in ollama_health.items() if healthy]
+    )
+    # With no model name saved the default runs; keep the earlier default on a
+    # server that has only that one (#1107).
+    unnamed_ollama = unnamed_ollama_categories(entry)
+    for category, model_key, url in (
+        ("chat", CONF_OLLAMA_CHAT_MODEL, ollama_chat_url),
+        ("vlm", CONF_OLLAMA_VLM, ollama_vlm_url),
+        ("summarization", CONF_OLLAMA_SUMMARIZATION_MODEL, ollama_sum_url),
+        ("sentinel", CONF_OLLAMA_SENTINEL_MODEL, ollama_sentinel_url),
+    ):
+        if category in unnamed_ollama:
+            options[model_key] = default_ollama_model(category, url)
 
     # One client per credential (#970). The type's client is built from the
     # flat option key, which holds whichever provider of that type the
@@ -3140,7 +3659,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         base_url: str, compatible_key: str
     ) -> RunnableSerializable[LanguageModelInput, BaseMessage] | None:
         try:
-            return ChatOpenAI(
+            return CompatibleChatOpenAI(
                 api_key=SecretStr(compatible_key),
                 base_url=normalize_openai_compatible_base_url(base_url),
                 timeout=120,
@@ -3253,6 +3772,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         CONF_OLLAMA_EMBEDDING_MODEL, RECOMMENDED_OLLAMA_EMBEDDING_MODEL
     )
 
+    # Unset, no keep-alive is sent and the server's own default applies (#1151).
+    # The form stores a float, and the client takes whole seconds only: 300.5
+    # would fail every Ollama embedding client's validation. Anything that is
+    # not a number of seconds is not sent, and the rest is kept in the form's
+    # range.
+    stored_embedding_keepalive = options.get(CONF_OLLAMA_EMBEDDING_KEEPALIVE)
+    ollama_embedding_keepalive: int | None = None
+    if (
+        isinstance(stored_embedding_keepalive, (int, float))
+        and not isinstance(stored_embedding_keepalive, bool)
+        and math.isfinite(stored_embedding_keepalive)
+    ):
+        ollama_embedding_keepalive = max(
+            KEEPALIVE_SENTINEL,
+            min(KEEPALIVE_MAX_SECONDS, round(stored_embedding_keepalive)),
+        )
+
     def _build_ollama_embeddings(url: str) -> OllamaEmbeddings | None:
         """Build Ollama embeddings at ``url``, or None if the client fails."""
         try:
@@ -3260,6 +3796,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
                 model=ollama_embedding_model,
                 base_url=url,
                 num_ctx=EMBEDDING_MODEL_CTX,
+                keep_alive=ollama_embedding_keepalive,
                 sync_client_kwargs=_ollama_httpx_client_kwargs(),
                 async_client_kwargs=_ollama_httpx_client_kwargs(),
             )
@@ -3402,6 +3939,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         embedding_model = ollama_embeddings
     # The store's re-embed (#855) runs on the primary's own client: a fallback
     # in the chain may hold a build nobody read.
+    if "embedding" in unserved:
+        # No chain was resolved for it, so nothing below replaces this.
+        embedding_model = None
     primary_embeddings = embedding_model
     # Read by the embedding-model repair check at the end of setup.
     ollama_embeddings_selected = embedding_model is not None and (
@@ -3866,7 +4406,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         chat_model = (_head_model("chat", gemini_provider) or NullChat()).with_config(
             config={
                 "configurable": {
-                    "model": gemini_chat_model,
+                    "model": gemini_served_model(gemini_chat_model),
                     **gemini_sampling_configurable(
                         model=gemini_chat_model,
                         temperature=chat_temp,
@@ -3896,7 +4436,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         ollama_chat_model = options.get(
             CONF_OLLAMA_CHAT_MODEL, RECOMMENDED_OLLAMA_CHAT_MODEL
         )
-        rf_chat = reasoning_field(model=ollama_chat_model, enabled=ollama_reasoning)
+        rf_chat = reasoning_field(
+            model=ollama_chat_model, enabled=ollama_reasoning, base_url=ollama_chat_url
+        )
         ollama_chat_model_options = {**ollama_chat_model_options, **rf_chat}
         chat_model = (chat_ollama_provider or NullChat()).with_config(
             config={
@@ -3949,7 +4491,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         vision_model = (_head_model("vlm", gemini_provider) or NullChat()).with_config(
             config={
                 "configurable": {
-                    "model": gemini_vlm,
+                    "model": gemini_served_model(gemini_vlm),
                     **gemini_sampling_configurable(
                         model=gemini_vlm,
                         temperature=vlm_temp,
@@ -3960,19 +4502,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
             }
         )
     elif vlm_provider == "anthropic":
+        anthropic_vlm_name = options.get(CONF_ANTHROPIC_VLM, RECOMMENDED_ANTHROPIC_VLM)
         vision_model = (
             _head_model("vlm", anthropic_provider) or NullChat()
         ).with_config(
             config={
                 "configurable": {
-                    "model": options.get(CONF_ANTHROPIC_VLM, RECOMMENDED_ANTHROPIC_VLM),
+                    "model": anthropic_vlm_name,
                     "temperature": vlm_temp,
+                    **thinking_off_configurable(anthropic_vlm_name),
                 }
             }
         )
     else:
         ollama_vlm = options.get(CONF_OLLAMA_VLM, RECOMMENDED_OLLAMA_VLM)
-        rf_vlm = reasoning_field(model=ollama_vlm, enabled=ollama_reasoning)
+        rf_vlm = reasoning_field(
+            model=ollama_vlm, enabled=ollama_reasoning, base_url=ollama_vlm_url
+        )
         vision_model = (vlm_ollama_provider or NullChat()).with_config(
             config={
                 "configurable": {
@@ -4044,7 +4590,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         ).with_config(
             config={
                 "configurable": {
-                    "model": gemini_sum_model,
+                    "model": gemini_served_model(gemini_sum_model),
                     **gemini_sampling_configurable(
                         model=gemini_sum_model,
                         temperature=sum_temp,
@@ -4057,16 +4603,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
             }
         )
     elif sum_provider == "anthropic":
+        anthropic_sum_name = options.get(
+            CONF_ANTHROPIC_SUMMARIZATION_MODEL,
+            RECOMMENDED_ANTHROPIC_SUMMARIZATION_MODEL,
+        )
         summarization_model = (
             _head_model("summarization", anthropic_provider) or NullChat()
         ).with_config(
             config={
                 "configurable": {
-                    "model": options.get(
-                        CONF_ANTHROPIC_SUMMARIZATION_MODEL,
-                        RECOMMENDED_ANTHROPIC_SUMMARIZATION_MODEL,
-                    ),
+                    "model": anthropic_sum_name,
                     "temperature": sum_temp,
+                    **thinking_off_configurable(anthropic_sum_name),
                 }
             }
         )
@@ -4076,7 +4624,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
             RECOMMENDED_OLLAMA_SUMMARIZATION_MODEL,
         )
         rf_summarization = reasoning_field(
-            model=ollama_summarization_model, enabled=ollama_reasoning
+            model=ollama_summarization_model,
+            enabled=ollama_reasoning,
+            base_url=ollama_sum_url,
         )
         summarization_model = (summarization_ollama_provider or NullChat()).with_config(
             config={
@@ -4150,7 +4700,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         ).with_config(
             config={
                 "configurable": {
-                    "model": gemini_sentinel_model,
+                    "model": gemini_served_model(gemini_sentinel_model),
                     **gemini_sampling_configurable(
                         model=gemini_sentinel_model,
                         temperature=sentinel_temp,
@@ -4161,16 +4711,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
             }
         )
     elif sentinel_provider == "anthropic":
+        anthropic_sentinel_name = options.get(
+            CONF_ANTHROPIC_SENTINEL_MODEL,
+            RECOMMENDED_ANTHROPIC_SENTINEL_MODEL,
+        )
         sentinel_model = (
             _head_model("sentinel", anthropic_provider) or NullChat()
         ).with_config(
             config={
                 "configurable": {
-                    "model": options.get(
-                        CONF_ANTHROPIC_SENTINEL_MODEL,
-                        RECOMMENDED_ANTHROPIC_SENTINEL_MODEL,
-                    ),
+                    "model": anthropic_sentinel_name,
                     "temperature": sentinel_temp,
+                    **thinking_off_configurable(anthropic_sentinel_name),
                 }
             }
         )
@@ -4196,7 +4748,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
                         RECOMMENDED_OLLAMA_SENTINEL_KEEPALIVE,
                     ),
                     **reasoning_field(
-                        model=ollama_sentinel_model, enabled=ollama_reasoning
+                        model=ollama_sentinel_model,
+                        enabled=ollama_reasoning,
+                        base_url=ollama_sentinel_url,
                     ),
                 }
             }
@@ -4205,10 +4759,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
     def _fallback_model_name(provider: ModelProviderConfig, category: str) -> Any:
         """Return the model name to use for a fallback provider/category."""
         settings = provider.data.get("settings", {})
+        if stored := settings.get(f"{category}_model"):
+            return stored
+        if provider.provider_type == "ollama":
+            return default_ollama_model(category, _ollama_provider_url(provider))
         spec = MODEL_CATEGORY_SPECS.get(category, {})
-        return settings.get(f"{category}_model") or spec.get(
-            "recommended_models", {}
-        ).get(provider.provider_type)
+        return spec.get("recommended_models", {}).get(provider.provider_type)
 
     def _category_top_p(category: str) -> float | None:
         """Return the top-p value for chat-like categories."""
@@ -4244,7 +4800,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
             if provider.provider_type in ("openai", "openai_compatible")
             else "model"
         )
-        config = {model_key: model_name, "temperature": temperature}
+        # Google answers a deprecated Gemini ID with its replacement; send that
+        # name so the client applies the served model's handling (#1109).
+        sent_name = (
+            gemini_served_model(model_name)
+            if provider.provider_type == "gemini" and model_name
+            else model_name
+        )
+        config = {model_key: sent_name, "temperature": temperature}
         # An OpenAI-compatible server applies the model's own top_p default.
         top_p = _category_top_p(category)
         if provider.provider_type == "openai_compatible":
@@ -4285,7 +4848,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
             remembered = chat_reasoning_by_model.get(str(model_name))
             if isinstance(remembered, Mapping) and "reasoning" in remembered:
                 reasoning_enabled = remembered["reasoning"]
-        rf_fallback = reasoning_field(model=str(model_name), enabled=reasoning_enabled)
+        rf_fallback = reasoning_field(
+            model=str(model_name),
+            enabled=reasoning_enabled,
+            base_url=_ollama_provider_url(provider),
+        )
         config = {
             "model": model_name,
             "temperature": temperature,
@@ -4387,6 +4954,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
             return provider
         inherited: dict[str, Any] = {}
         model_name = configurable.get("model_name") or configurable.get("model")
+        # The primary's default was picked for its own server; the fallback's
+        # server may have only the other one (#1107).
+        if provider.provider_type == "ollama" and category in unnamed_ollama:
+            model_name = None
         # A fine-tuned OpenAI or tuned Gemini model belongs to one account, so
         # another account keeps its recommended model (#1022 review).
         if model_name and not str(model_name).startswith(_ACCOUNT_MODEL_PREFIXES):
@@ -4441,6 +5012,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
                         "anthropic", model_name, default_to_flat=False
                     )
                 )
+            else:
+                # Vision, summarization and Sentinel calls never asked for
+                # thinking; on Claude 5 they get it unless it is turned off.
+                anthropic_config.update(thinking_off_configurable(model_name))
             return model.with_config(config={"configurable": anthropic_config})
         if provider.provider_type == "ollama":
             return _configured_ollama_model(
@@ -4544,6 +5119,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         # A single provider is wrapped too, so a stall is detected, shown and
         # failed fast even with no fallback to go to (#828).
         return wrapper_factory(chain)
+
+    # No chain: the model built above is nobody's choice (see `unserved`).
+    if "chat" in unserved:
+        chat_model = NullChat()
+    if "vlm" in unserved:
+        vision_model = NullChat()
+    if "summarization" in unserved:
+        summarization_model = NullChat()
 
     # ----- Wrap chat / VLM / summarization with fallback chains -----
     # Primary model already carries per-feature config (model_name, temp, etc.).
@@ -4728,6 +5311,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         audit_store,
         entry_id=entry.entry_id,
         notify_service=options.get(CONF_NOTIFY_SERVICE),
+        pending_prompt_ttl=pending_prompt_ttl_from(options),
     )
     action_handler.network_inventory = network_inventory
     notifier = SentinelNotifier(
@@ -4744,6 +5328,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
     # Sentinel's model: its own chain when a "Sentinel Model" feature is set
     # up, else the chat model and its deployment, as before (#866).
     sentinel_llm = sentinel_model if sentinel_model is not None else chat_model
+    if "sentinel" in held_local:
+        # The Sentinel Model's local provider was deleted and the Conversation
+        # model is, or can fall back to, a cloud one: home state stays local,
+        # so triage, discovery and explanations run on no model (#1216).
+        LOGGER.warning(
+            "The Sentinel Model feature is assigned a local model provider "
+            "that no longer exists, and the Conversation model can run on a "
+            "cloud provider. Sentinel is not moved to it on its own: triage, "
+            "rule discovery and explanations are off until the feature is "
+            "given a provider. Sentinel's rules and notifications keep working."
+        )
+        sentinel_llm = NullChat()
     sentinel_deployment = (
         model_deployments.get("sentinel", chat_deployment)
         if sentinel_model is not None
@@ -4780,6 +5376,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
 
     # Issue #262: optional LLM triage service.
     triage_service: SentinelTriageService | None = None
+    # What discovery's and triage's failure records are kept for (#1173,
+    # #1188): a new model starts them over.
+    sentinel_model_key = configured_sentinel_model(entry)
     if options.get(CONF_SENTINEL_TRIAGE_ENABLED, RECOMMENDED_SENTINEL_TRIAGE_ENABLED):
         triage_timeout = int(
             options.get(
@@ -4799,12 +5398,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
             deployment=sentinel_deployment,
             health_stats=sentinel_run_stats,
             max_per_run=triage_max_per_run,
+            hass=hass,
+            entry_id=entry.entry_id,
+            model_key=sentinel_model_key,
         )
         LOGGER.info(
             "Sentinel LLM triage enabled (timeout=%ds, at most %d call(s) per run).",
             triage_timeout,
             triage_max_per_run,
         )
+    if triage_service is None or not options.get(
+        CONF_SENTINEL_ENABLED, RECOMMENDED_SENTINEL_ENABLED
+    ):
+        # Off now: no run is left to clear a notice that it kept failing.
+        async_clear_triage_issue(hass, entry.entry_id)
+    if not options.get(CONF_SENTINEL_ENABLED, RECOMMENDED_SENTINEL_ENABLED):
+        # Off now: no run is left to clear a notice about a rule (#960).
+        async_clear_rule_cannot_fire_issue(hass, entry.entry_id)
     # Issue #265: optional baseline updater (requires PostgreSQL pool).
     # Baseline collection is gated on sentinel_enabled acting as master switch.
     baseline_updater: SentinelBaselineUpdater | None = None
@@ -4834,6 +5444,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         pseudonymizer=pseudonymizer,
         network_inventory=network_inventory,
     )
+
+    # An Undo tap tells the rule that turned a plug off to leave it alone.
+    def _leave_on(entity_ids: list[str]) -> None:
+        sentinel.leave_on(entity_ids)
+
+    def _undo_allowed(away_since: str | None) -> bool:
+        return sentinel.undo_allowed(away_since)
+
+    def _undo_block_reason(calls: dict[str, list[str]]) -> str | None:
+        return sentinel.undo_block_reason(calls)
+
+    # An Execute tap on a finding with actions makes its stored calls (#789).
+    async def _run_on_tap(
+        finding: AnomalyFinding, user_id: str | None
+    ) -> dict[str, Any]:
+        return await sentinel.async_run_on_tap(finding, user_id)
+
+    action_handler.on_undo = _leave_on
+    action_handler.undo_allowed = _undo_allowed
+    action_handler.undo_block_reason = _undo_block_reason
+    action_handler.run_on_tap = _run_on_tap
+    discovery_enabled = bool(
+        options.get(CONF_SENTINEL_ENABLED, RECOMMENDED_SENTINEL_ENABLED)
+        and options.get(
+            CONF_SENTINEL_DISCOVERY_ENABLED, RECOMMENDED_SENTINEL_DISCOVERY_ENABLED
+        )
+    )
     discovery_engine = SentinelDiscoveryEngine(
         hass=hass,
         options=options,
@@ -4844,6 +5481,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         baseline_updater=baseline_updater,
         deployment=sentinel_deployment,
         health_stats=sentinel_run_stats,
+        entry_id=entry.entry_id if discovery_enabled else None,
+        model_key=sentinel_model_key,
     )
 
     face_recognition = options.get(CONF_FACE_RECOGNITION, RECOMMENDED_FACE_RECOGNITION)
@@ -4860,6 +5499,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
     entry.runtime_data = HGAData(
         options=options,
         chat_model=chat_model,
+        chat_has_provider="chat" not in unserved,
         chat_model_options=ollama_chat_model_options,
         vision_model=vision_model,
         summarization_model=summarization_model,
@@ -4939,14 +5579,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
             sentinel.start()
         else:
             defer_start_until_hass_started(hass, entry, sentinel.start)
-    if options.get(CONF_SENTINEL_ENABLED, RECOMMENDED_SENTINEL_ENABLED) and options.get(
-        CONF_SENTINEL_DISCOVERY_ENABLED,
-        RECOMMENDED_SENTINEL_DISCOVERY_ENABLED,
-    ):
+    if discovery_enabled:
         if hass.is_running:
             discovery_engine.start()
         else:
             defer_start_until_hass_started(hass, entry, discovery_engine.start)
+    else:
+        # Off now: no cycle is left to clear a notice that it kept failing.
+        async_clear_discovery_issue(hass, entry.entry_id)
 
     if baseline_updater is not None:
         if hass.is_running:
@@ -5019,13 +5659,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         "chat=%s, vlm=%s, summarization=%s, sentinel=%s. embeddings=%s. "
         "OpenAI ok=%s, Ollama ok=%s, Gemini ok=%s, Anthropic ok=%s."
     )
+    # A category with no provider runs no model, whatever type the options'
+    # defaults name for it (#1216).
+    sentinel_label = sentinel_provider or ("none" if "chat" in unserved else "chat")
     LOGGER.info(
         msg,
-        chat_provider,
-        vlm_provider,
-        sum_provider,
-        sentinel_provider or "chat",
-        embedding_provider,
+        "none" if "chat" in unserved else chat_provider,
+        "none" if "vlm" in unserved else vlm_provider,
+        "none" if "summarization" in unserved else sum_provider,
+        "none" if "sentinel" in held_local else sentinel_label,
+        "none" if "embedding" in unserved else embedding_provider,
         openai_ok,
         ollama_any_ok,
         gemini_ok,
@@ -5242,7 +5885,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         if proposal_store is None:
             return {"records": []}
         records = await proposal_store.async_get_latest(limit)
-        return {"records": records}
+        return {"records": _proposal_records_for_display(hass, records)}
 
     _register_entry_service(
         hass,
@@ -5393,10 +6036,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
             return {"status": "unavailable", "entry_id": entry.entry_id}
 
         sentinel.set_autonomy_level(entry.entry_id, level, pin=pin)
+        saved = await sentinel.async_save_stop()
         # Show the new level on the health sensor now, not after the next run:
         # a level 0 that silences Sentinel must be visible at once (#783).
         async_dispatcher_send(hass, SIGNAL_SENTINEL_RUN_COMPLETE)
-        return {"status": "ok", "entry_id": entry.entry_id, "level": level}
+        stopped = sentinel.actions_stopped()
+        if not saved:
+            # The level is set and the stop holds for now; the caller must
+            # not take it for one that survives a restart (#789).
+            msg = (
+                f"Autonomy level set to {level}, but Sentinel could not save "
+                f"that automatic actions are {'stopped' if stopped else 'resumed'}"
+                ": a restart will forget it. Call the service again."
+            )
+            raise HomeAssistantError(msg)
+        return {
+            "status": "ok",
+            "entry_id": entry.entry_id,
+            "level": level,
+            "automatic_actions_stopped": stopped,
+        }
 
     _register_entry_service(
         hass,
@@ -5569,9 +6228,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         if s.subentry_type == SUBENTRY_TYPE_SENTINEL
     }
 
-    # A Database subentry deleted from the UI is reloaded for by the domain's
-    # own watcher (`async_watch_database_deletion`, #870, #883), which also
-    # covers an entry that never finished a setup; not here.
+    # A Database or Model Provider subentry deleted from the UI is reloaded for
+    # by the domain's own watcher (`async_watch_subentry_deletion`, #870, #883,
+    # #1115), which also covers an entry that never finished a setup; not here.
 
     # The diff lasts until the reload replaces this listener, and the
     # reload's own state changes (unload in progress) fire this signal too, so
@@ -5643,6 +6302,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
         hass,
         entry.entry_id,
         database_missing=db_uri is None and bool(providers),
+    )
+    # No provider, new entry included: an entry that ran on the old default
+    # server has no feature or database to tell it from a new one (#1118).
+    async_sync_model_provider_issue(
+        hass, entry.entry_id, provider_missing=not providers
     )
     # Same placement: a selection holding only APIs the agent skips (the
     # admin-only "Home Assistant" API) fails every turn, and an install that
@@ -5819,7 +6483,7 @@ async def _cancel_build_watch(rd: HGAData) -> None:
         await _cancel_and_wait(note, "embedding writer note")
 
 
-async def async_unload_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool:  # noqa: PLR0915
     """Unload the config entry."""
     # Platforms come down FIRST, and a refusal aborts before anything is torn
     # down. Every teardown below is irreversible — the engines set a one-way
@@ -5918,9 +6582,15 @@ async def async_unload_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool
     async_clear_llm_api_issue(hass, entry.entry_id)
     async_clear_ollama_embedding_model_issue(hass, entry.entry_id)
     async_clear_embedding_size_issue(hass, entry.entry_id)
-    # Same for the left-out and the held embedding fallbacks: setup re-syncs
-    # them, so a reload keeps the user's dismissal; a disable drops them.
+    # Same for the left-out and the held embedding fallbacks and the retired
+    # OpenAI model issues (#1110): setup re-syncs them, so a reload keeps the
+    # user's dismissal; a disable drops them.
+    # The no-provider notice too: an entry kept for speech only may have it
+    # ignored, and a reload that deleted it would bring it back (#1118).
     if entry.disabled_by is not None:
+        async_clear_model_provider_issue(hass, entry.entry_id)
+        async_clear_feature_held_local_issue(hass, entry.entry_id)
+        async_clear_retired_model_issue(hass, entry.entry_id)
         async_clear_other_model_fallback_issue(hass, entry.entry_id)
         async_clear_other_build_fallback_issue(hass, entry.entry_id)
         async_clear_held_fallback_issue(hass, entry.entry_id)
@@ -5932,6 +6602,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> bool
     # longer applies.
     if entry.disabled_by is not None:
         async_clear_unknown_person_issue(hass, entry.entry_id)
+        async_clear_discovery_issue(hass, entry.entry_id)
+        async_clear_triage_issue(hass, entry.entry_id)
+        async_clear_rule_cannot_fire_issue(hass, entry.entry_id)
     return True
 
 
@@ -5942,8 +6615,12 @@ async def async_remove_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> None
     Every one is keyed by entry_id, so a remove-and-re-add (new entry_id)
     would otherwise leave the old ones standing until a restart.
     """
+    forget_entry(entry.entry_id)
     async_clear_database_issue(hass, entry.entry_id)
+    async_clear_model_provider_issue(hass, entry.entry_id)
+    async_clear_feature_held_local_issue(hass, entry.entry_id)
     async_clear_llm_api_issue(hass, entry.entry_id)
+    async_clear_retired_model_issue(hass, entry.entry_id)
     async_clear_ollama_embedding_model_issue(hass, entry.entry_id)
     async_clear_embedding_size_issue(hass, entry.entry_id)
     async_clear_other_model_fallback_issue(hass, entry.entry_id)
@@ -5952,6 +6629,9 @@ async def async_remove_entry(hass: HomeAssistant, entry: HGAConfigEntry) -> None
     async_clear_embedding_model_changed_issue(hass, entry.entry_id)
     async_clear_pin_pipeline_issue(hass, entry.entry_id)
     async_clear_unknown_person_issue(hass, entry.entry_id)
+    async_clear_discovery_issue(hass, entry.entry_id)
+    async_clear_triage_issue(hass, entry.entry_id)
+    async_clear_rule_cannot_fire_issue(hass, entry.entry_id)
 
 
 async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:  # noqa: C901, PLR0912, PLR0915
@@ -6151,7 +6831,11 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) ->
                 provider_type = provider_types.get(provider_id or "", "ollama")
                 settings = provider_settings.get(provider_id or "", {})
                 spec = MODEL_CATEGORY_SPECS.get(category or "", {})
-                model_name = spec.get("recommended_models", {}).get(provider_type)
+                model_name = (
+                    None
+                    if _ollama_default_varies(category, provider_type)
+                    else spec.get("recommended_models", {}).get(provider_type)
+                )
                 if category and provider_type in {"ollama", "openai", "gemini"}:
                     model_name = settings.get(f"{category}_model") or model_name
 

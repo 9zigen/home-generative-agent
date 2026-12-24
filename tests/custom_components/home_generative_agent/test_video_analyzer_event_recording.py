@@ -13,6 +13,7 @@ dedupe history reset, name-collision placement, orphan sweep, and shutdown.
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import os
 import shutil
@@ -28,6 +29,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 import respx
+from homeassistant.exceptions import HomeAssistantError
 
 import custom_components.home_generative_agent.core.event_recording as er_mod
 import custom_components.home_generative_agent.core.video_analyzer as va_mod
@@ -35,6 +37,9 @@ from custom_components.home_generative_agent.config_flow import DEFAULT_OPTIONS
 from custom_components.home_generative_agent.const import (
     CONF_VIDEO_ANALYZER_EVENT_RECORDING_ENABLED,
     CONF_VIDEO_ANALYZER_MOTION_CAMERA_MAP,
+    CONF_VIDEO_ANALYZER_RECORDING_MAX_FRAMES,
+    RECOMMENDED_VIDEO_ANALYZER_RECORDING_MAX_FRAMES,
+    VIDEO_ANALYZER_RECORDING_MAX_FRAMES_MAX,
 )
 from custom_components.home_generative_agent.core.event_recording import (
     RecordingError,
@@ -46,6 +51,9 @@ from custom_components.home_generative_agent.core.event_recording import (
     is_valid_event_id,
     recording_url_from_state,
     thin_frames,
+)
+from custom_components.home_generative_agent.core.fallback import (
+    ProviderCircuitOpenError,
 )
 from custom_components.home_generative_agent.core.video_analyzer import (
     VideoAnalyzer,
@@ -216,7 +224,9 @@ def test_thin_frames_spreads_evenly_first_and_last() -> None:
 def test_thin_frames_edges() -> None:
     assert thin_frames([], 8) == []
     assert thin_frames([1, 2, 3], 0) == []
-    assert thin_frames([1, 2, 3], 1) == [(0, 1)]
+    assert thin_frames([1, 2, 3], 1) == [(1, 2)]
+    assert thin_frames([1, 2, 3, 4], 1) == [(1, 2)]
+    assert thin_frames([7], 1) == [(0, 7)]
 
 
 def test_ffmpeg_binary_prefers_ha_manager(hass: MagicMock) -> None:
@@ -1575,6 +1585,53 @@ async def test_a_finished_window_analysis_is_forgotten(
     assert va._flush_tasks == set()  # type: ignore[attr-defined]
 
 
+@pytest.mark.parametrize(
+    ("error", "level", "has_traceback"),
+    [
+        (
+            HomeAssistantError("All embedding providers failed"),
+            logging.WARNING,
+            False,
+        ),
+        (ProviderCircuitOpenError("breaker open"), logging.DEBUG, False),
+        (RuntimeError("bug"), logging.ERROR, True),
+    ],
+    ids=["provider_outage", "provider_refused", "unexpected"],
+)
+async def test_a_failed_window_analysis_is_logged_not_left_unretrieved(  # noqa: PLR0913
+    va: VideoAnalyzer,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    error: Exception,
+    level: int,
+    has_traceback: bool,  # noqa: FBT001
+) -> None:
+    """A one-off analysis error is logged here, not as an unretrieved task."""
+    loop = asyncio.get_running_loop()
+    unretrieved: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: unretrieved.append(ctx))
+    try:
+        va._create_background_task = lambda coro, _name: asyncio.ensure_future(coro)  # type: ignore[method-assign,assignment]
+        va._analyze_and_finalize = AsyncMock(side_effect=error)  # type: ignore[method-assign]
+        await _land_recording_frames(va, tmp_path)
+        (flush,) = va._flush_tasks  # type: ignore[attr-defined]
+
+        with caplog.at_level(logging.DEBUG, logger=va_mod.LOGGER.name):
+            await asyncio.wait([flush])
+            await asyncio.sleep(0)
+        del flush
+        gc.collect()
+    finally:
+        loop.set_exception_handler(previous)
+
+    assert unretrieved == []
+    (record,) = [r for r in caplog.records if "batch dropped" in r.getMessage()]
+    assert record.levelno == level
+    assert CAMERA in record.getMessage()
+    assert (record.exc_info is not None) is has_traceback
+
+
 async def test_no_window_analysis_starts_after_stop(va: VideoAnalyzer) -> None:
     """A caller resuming after stop() cleared the set starts nothing untracked."""
     spawn = _stub_bg_task(va)
@@ -1601,3 +1658,73 @@ def test_ingest_keeps_the_generation_read_before_the_window_cap(
     va._handle_event_select_change(_select_event(_state("222"), new_state))  # type: ignore[attr-defined]
     assert va._window_generation[CAMERA] == 1  # type: ignore[attr-defined]
     assert va._event_recording_task_gen[f"{CAMERA}:333"] == 0  # type: ignore[attr-defined]
+
+
+# ---------------------------------------------------------------------------
+# Configurable frame cap (#1074)
+# ---------------------------------------------------------------------------
+
+
+def test_frame_cap_default_is_the_long_standing_cap() -> None:
+    """An install that never sets the option analyzes what it always did."""
+    assert (
+        RECOMMENDED_VIDEO_ANALYZER_RECORDING_MAX_FRAMES == er_mod.RECORDING_MAX_FRAMES
+    )
+    assert VIDEO_ANALYZER_RECORDING_MAX_FRAMES_MAX == er_mod.RECORDING_MAX_FRAMES
+    assert (
+        DEFAULT_OPTIONS[CONF_VIDEO_ANALYZER_RECORDING_MAX_FRAMES]
+        == RECOMMENDED_VIDEO_ANALYZER_RECORDING_MAX_FRAMES
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (3, 3),
+        (3.0, 3),  # the number selector stores a float
+        ("2", 2),  # a string survives a restore
+        (1, 1),
+        (0, 1),  # zero frames would analyze nothing for the event
+        (-4, 1),
+        (99, VIDEO_ANALYZER_RECORDING_MAX_FRAMES_MAX),
+        (None, RECOMMENDED_VIDEO_ANALYZER_RECORDING_MAX_FRAMES),
+        ("abc", RECOMMENDED_VIDEO_ANALYZER_RECORDING_MAX_FRAMES),
+        ("nan", RECOMMENDED_VIDEO_ANALYZER_RECORDING_MAX_FRAMES),
+        ("inf", RECOMMENDED_VIDEO_ANALYZER_RECORDING_MAX_FRAMES),
+    ],
+)
+def test_frame_cap_option_is_read_and_clamped(
+    va: VideoAnalyzer, entry: MagicMock, value: object, expected: int
+) -> None:
+    entry.runtime_data.options[CONF_VIDEO_ANALYZER_RECORDING_MAX_FRAMES] = value
+
+    assert va._recording_max_frames() == expected  # type: ignore[attr-defined]
+
+
+def test_frame_cap_unset_uses_the_default(va: VideoAnalyzer) -> None:
+    assert (
+        va._recording_max_frames()  # type: ignore[attr-defined]
+        == RECOMMENDED_VIDEO_ANALYZER_RECORDING_MAX_FRAMES
+    )
+
+
+@pytest.mark.usefixtures("ffmpeg_present")
+async def test_ingest_analyzes_only_the_configured_frame_count(
+    va: VideoAnalyzer, hass: MagicMock, entry: MagicMock
+) -> None:
+    """A lower cap keeps fewer frames, still spread from first to last."""
+    entry.runtime_data.options[CONF_VIDEO_ANALYZER_RECORDING_MAX_FRAMES] = 3.0
+    hass.states.get.return_value = _state("222")
+    va._active_motion_cameras[CAMERA] = MagicMock()  # type: ignore[attr-defined]
+    va._event_snapshot_buffers[CAMERA] = deque()  # type: ignore[attr-defined]
+
+    with (
+        patch.object(va_mod, "download_recording", _fake_download),
+        patch.object(va_mod, "extract_frames", _fake_extract(12)),
+    ):
+        await _run_ingest(va)
+
+    buffer = list(va._event_snapshot_buffers[CAMERA])  # type: ignore[attr-defined]
+    assert [p.name[-8:] for p in buffer] == ["_r00.jpg", "_r06.jpg", "_r11.jpg"]
+    metrics = va._metrics[CAMERA]  # type: ignore[attr-defined]
+    assert metrics.recording_frames == 3

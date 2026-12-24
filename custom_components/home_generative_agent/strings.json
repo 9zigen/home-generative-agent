@@ -137,7 +137,7 @@
         },
         "model": {
           "title": "Model & advanced options",
-          "description": "Select a model and optional advanced settings.",
+          "description": "Select a model and optional advanced settings.\n\nOpenAI providers only: OpenAI shuts down its transcription models gpt-4o-mini-transcribe, gpt-4o-transcribe and whisper-1 on 2027-02-26. A provider that still has one of them saved moves to gpt-transcribe the day before. Translate to English ends with whisper-1. A Local provider is affected only if its server URL is api.openai.com.",
           "data": {
             "model_name": "Model",
             "language": "Language (optional)",
@@ -149,7 +149,10 @@
             "extra_body": "Extra request body (JSON, optional)"
           },
           "data_description": {
+            "language": "The spoken language as a two-letter code, such as en or de. OpenAI is sent en-US as en, since it rejects a region. Leave blank to let the model detect it.",
             "prompt": "Vocabulary hints sent with the audio, such as names the model gets wrong. Whether it has any effect depends on the server. OpenAI uses it. Some OpenAI-compatible servers accept it and ignore it (OpenRouter does), and the JSON request format, offered for OpenAI-compatible servers, does not send it. No error is shown when it is ignored.",
+            "translate": "On OpenAI only whisper-1 can translate, until 2027-02-26; other OpenAI models transcribe in the spoken language instead. Local whisper servers can translate with any whisper model.",
+            "response_format": "text suits almost everyone. On OpenAI only whisper-1 has verbose_json, srt and vtt; other OpenAI models are sent text instead.",
             "request_format": "How the audio is sent. Multipart upload is OpenAI's own shape and works everywhere. JSON with base64 audio is OpenRouter's native transcription shape - pick it only if your server documents it. It has no translations endpoint and ignores the Prompt field above.",
             "extra_body": "A JSON object merged into the request body, for fields HGA does not expose. On OpenRouter this is where provider options such as keyword biasing go, and those need the JSON request format. See the STT section of the documentation for a worked example. Leave blank if unsure."
           }
@@ -198,7 +201,7 @@
         },
         "model": {
           "title": "Model, voice & advanced options",
-          "description": "Select a model and voice, and optional advanced settings.",
+          "description": "Select a model and voice, and optional advanced settings.\n\nOpenAI providers only: OpenAI shuts down its speech models gpt-4o-mini-tts, tts-1 and tts-1-hd on 2027-01-06. From that date a provider that still has one of them saved speaks with gpt-realtime-2.1-mini instead. Local providers are not affected.",
           "data": {
             "model_name": "Model",
             "voice": "Voice",
@@ -206,9 +209,9 @@
             "instructions": "Voice instructions (optional)"
           },
           "data_description": {
-            "voice": "OpenAI: alloy, ash, ballad, cedar, coral, echo, fable, marin, nova, onyx, sage, shimmer, or verse. Local: a voice id the server's model provides, e.g. af_heart for Kokoro.",
-            "speed": "Playback speed multiplier, 0.25 to 4.0. 1.0 is normal speed.",
-            "instructions": "How the voice should sound, e.g. tone or pacing. Used only by OpenAI gpt-4o-mini-tts models; ignored elsewhere."
+            "voice": "OpenAI gpt-realtime-2.1-mini: alloy, ash, ballad, cedar, coral, echo, marin, sage, shimmer, or verse (marin and cedar sound best; fable, nova and onyx are spoken as marin). The older OpenAI models also have fable, nova and onyx. Local: a voice id the server's model provides, e.g. af_heart for Kokoro.",
+            "speed": "Playback speed multiplier, 0.25 to 4.0. 1.0 is normal speed. gpt-realtime-2.1-mini goes no faster than 1.5.",
+            "instructions": "How the voice should sound, e.g. tone or pacing. Used only by the OpenAI models gpt-realtime-2.1-mini and gpt-4o-mini-tts; ignored elsewhere."
           }
         }
       },
@@ -255,6 +258,9 @@
             "sentinel_persistent_record": "Also keep each pushed alert's full text in Home Assistant notifications",
             "critical_action_pin": "Level-increase PIN (optional, 4-10 digits)",
             "notify_service": "Notify service (optional)"
+          },
+          "data_description": {
+            "critical_action_pin": "Asked for when the \"Set sentinel autonomy level\" action raises the level. Changing the autonomy level in Advanced setup does not ask for it."
           }
         },
         "settings": {
@@ -282,6 +288,8 @@
             "sentinel_baseline_sustained_minutes": "Cyclical load gate: minutes above threshold before alerting (0 = disabled)",
             "sentinel_appliance_power_threshold_w": "Appliance power rule: power threshold (W)",
             "sentinel_appliance_duration_min": "Appliance power rule: duration before alert (minutes)",
+            "sentinel_away_plugs": "Plugs to watch while everyone is away",
+            "sentinel_away_plug_delay_min": "Plug rule: minutes everyone must be away before the alert",
             "sentinel_network_enabled": "Enable network and Home Assistant security audit",
             "sentinel_network_offline_device_min": "Security device offline threshold (minutes)",
             "sentinel_network_unknown_device_grace_min": "New network device grace period (minutes)",
@@ -293,6 +301,9 @@
             "sentinel_require_pin_for_level_increase": "Require PIN for autonomy level increases",
             "sentinel_autonomy_level": "Autonomy level",
             "sentinel_runtime_override_ttl_minutes": "Autonomy override duration (minutes)",
+            "sentinel_auto_exec_canary_mode": "Dry run of automatic actions",
+            "sentinel_auto_execute_allowed_services": "Automatic actions allowed",
+            "sentinel_auto_execute_max_actions_per_hour": "Most automatic actions per hour",
             "sentinel_daily_digest_enabled": "Enable daily digest notification",
             "sentinel_daily_digest_time": "Daily digest time (HH:MM:SS)",
             "sentinel_persistent_record": "Also keep each pushed alert's full text in Home Assistant notifications",
@@ -309,7 +320,7 @@
           "data_description": {
             "sentinel_outdoor_temperature_entity": "Optional. A weather entity or an outdoor temperature sensor for the temperature shown when heating or cooling explains a power alert. Left empty, the first weather entity is used.",
             "explain_enabled": "Let a model write the wording of each alert instead of using the rule's own fixed summary. This only changes how an alert reads -- never whether you get it, which is what LLM triage above decides. It costs one model call per alert actually sent, and runs after triage, so a suppressed finding never reaches it. The Home Assistant & network security alerts and the alarm-disarm alerts always keep their exact wording and are not affected. Set the finding explanation language below to have that wording written in another language. Off by default.",
-            "sentinel_response_language": "Language for the LLM-authored finding explanation shown in notifications, e.g. 'Czech'. Leave empty for English. Discovery candidate title/summary and triage decision/reason_code/summary are unaffected -- those are parsed by code and always stay in English.",
+            "sentinel_response_language": "Language for the LLM-authored finding explanation shown in notifications, e.g. 'Czech'. Leave empty for English. Discovery proposals and triage decisions are unaffected: Sentinel's code reads them, so they always stay in English.",
             "sentinel_rule_entity_exclusions_all": "Pick entities Sentinel should ignore everywhere -- e.g. a touch panel's template lock that only mirrors another entity's state. Excluded entities are dropped from every rule's findings and no longer wake Sentinel, so a real anomaly involving them is only caught on the next poll (default 5 minutes). Don't exclude a camera, lock, or alarm panel you still want instant alerts from.",
             "sentinel_rule_entity_exclusions": "For excluding an entity from one specific rule only (not all of them), and for glob patterns such as camera.map_*, which the picker above cannot hold. Expects a JSON object whose keys are anomaly types and whose values are lists of entity IDs; the \"*\" key means all rules. See the Sentinel docs for examples. Most people won't need this -- use the picker above instead.",
             "sentinel_triage_enabled": "Run one extra LLM call per finding that may suppress low-value alerts. Needs a configured chat model and Sentinel autonomy level 1 or higher -- at level 0 the switch has no effect. The model can only suppress or pass a finding -- it never changes, creates or acts on one, and any error or timeout passes the finding through. Off by default.",
@@ -322,8 +333,14 @@
             "sentinel_network_audit_share_details": "On, the chat agent's security audit gives the chat model the findings' details (device names, ports, token names) so it can explain them. Off, the model gets only counts, severities, and fixed titles, and the full report goes to a Home Assistant persistent notification when an administrator asked (a voice satellite or a non-admin account gets the digest only). Network addresses are redacted either way. On by default.",
             "sentinel_ha_token_stale_days": "Age in days past which a long-lived access token is reported. Home Assistant does not record when a long-lived token is used, so age is the only fact available and the alert suggests rotating old tokens. Default 90.",
             "sentinel_auth_ip_retention_days": "How long an address seen using an access token stays in the security audit's inventory. Addresses are stored as one-way hashes, never in the clear, and at most 20 are kept per token. Default 90 days.",
-            "sentinel_autonomy_level": "The level Sentinel runs at when no override is set, kept across restarts and Basic setup. 0 is passive: finding alerts and the daily digest stop; findings are still recorded. A change seen meanwhile (a new device, admin or token, public IP or port mapping) alerts when you raise the level, and a condition still true alerts again once its cooldown ends. Baseline and one-time setup notices still appear. 1 notifies. Levels 2 and 3 are reserved for automatic actions, which are not available yet; today they notify exactly like level 1. The Sentinel health sensor's autonomy_level attribute shows the level in force. A level set with the sentinel_set_autonomy_level service ends after the override duration, a restart, or a change to this setting.",
-            "sentinel_runtime_override_ttl_minutes": "How long a level set with the sentinel_set_autonomy_level service lasts before Sentinel returns to the configured autonomy level. A restart also ends it."
+            "sentinel_autonomy_level": "The level Sentinel runs at when no override is set, kept across restarts and Basic setup. 0 is passive: finding alerts and the daily digest stop; findings are still recorded. A change seen meanwhile (a new device, admin or token, public IP or port mapping) alerts when you raise the level, and a condition still true alerts again once its cooldown ends. Baseline and one-time setup notices still appear. 1 notifies. Levels 2 and 3 are for automatic actions. Sentinel does not act on its own yet: these levels notify like level 1, and with the dry run below turned on, an alert also says what Sentinel would have done. The Autonomy level attribute of the Sentinel Health sensor shows the level in force. A level set with the \"Set sentinel autonomy level\" action ends after the override duration, a restart, or a change to this setting. Changing this setting does not ask for the level-increase PIN: the PIN guards only the action.",
+            "sentinel_runtime_override_ttl_minutes": "How long a level set with the \"Set sentinel autonomy level\" action lasts before Sentinel returns to the configured autonomy level. A restart also ends it.",
+            "sentinel_auto_exec_canary_mode": "At autonomy level 2 or 3, an alert gains a line saying what Sentinel would have done on its own. Nothing is run: Sentinel does not act on its own yet. Only an action allowed below is reported, and never one on anything a Critical Action PIN rule covers. An alert with that line skips LLM triage. A plug is reported once per trip away, as it would be switched off once. Setting level 0 or 1 with the \"Set sentinel autonomy level\" action stops the dry run until level 2 or 3 is set with that action again (with the PIN, when the level-increase PIN is on) or the autonomy level above is changed. Off by default.",
+            "sentinel_auto_execute_allowed_services": "The actions Sentinel may take on its own. Today there is one: turning off the plugs on the list above once everyone has been away. An action that is not selected is left to you, and the dry run does not report it. Empty by default.",
+            "sentinel_auto_execute_max_actions_per_hour": "The most automatic actions in any hour. Past it, the action is left to you and the alert is handled like any other. The dry run counts what it would have run.",
+            "sentinel_away_plugs": "Optional. Smart plugs (switch entities) that should not stay on in an empty home, such as a tumble drier or an iron. A listed plug that is still on once everyone has been away for the time below raises an alert. Nothing off this list is reported. Needs at least one person entity; a person whose state is unknown or unavailable is not counted as away. Leave empty to turn the rule off.",
+            "sentinel_require_pin_for_level_increase": "When on, the \"Set sentinel autonomy level\" action asks for the PIN to raise the level above both the level in force and the configured Autonomy level. Changing Autonomy level in this form does not ask for it. Saving a PIN turns this on; to turn it off, uncheck it and leave the PIN box blank.",
+            "critical_action_pin": "Asked for when the \"Set sentinel autonomy level\" action raises the level. Changing Autonomy level in this form does not ask for it. Leave it blank to keep the saved PIN, as long as \"Require PIN for autonomy level increases\" stays checked."
           }
         }
       }
@@ -456,8 +473,13 @@
       "options": {
         "0": "0 – Passive (no finding alerts)",
         "1": "1 – Notify (default)",
-        "2": "2 – Notify (automatic actions: future)",
-        "3": "3 – Notify (automatic actions: future)"
+        "2": "2 – Notify (automatic actions: dry run only)",
+        "3": "3 – Notify (automatic actions: dry run only)"
+      }
+    },
+    "sentinel_auto_execute_allowed_services": {
+      "options": {
+        "switch_turn_off": "Turn off a listed plug left on while everyone is away"
       }
     }
   },
@@ -495,6 +517,7 @@
           "video_analyzer_mode": "Video analyzer mode",
           "video_analyzer_uniqueness_enabled": "Enable perceptual-hash frame filter (dHash)",
           "video_analyzer_event_recording_enabled": "Analyze Ring event recordings (ring-mqtt, Ring Protect)",
+          "video_analyzer_recording_max_frames": "Event recording frames to analyze",
           "video_analyzer_motion_camera_map": "Motion sensor → camera overrides (optional)",
           "notify_service": "Video Analyzer Notify Service (optional)",
           "video_analyzer_notification_cooldown_s": "Camera notification cooldown (seconds)",
@@ -513,6 +536,7 @@
           "voice_tool_acknowledgement": "Spoken acknowledgement (voice only)",
           "voice_tool_acknowledgement_timing": "When to speak the acknowledgement",
           "speaker_sensors": "Speaker recognition sensors",
+          "voxprint_wait": "Wait briefly for Voxprint",
           "memory_max_per_person": "Max memories per person",
           "tool_retrieval_limit": "Tool retrieval limit",
           "tool_relevance_threshold": "Tool relevance threshold",
@@ -531,13 +555,15 @@
           "voice_tool_acknowledgement": "Said by a voice satellite while the agent works on a request, so a slow question is not met with silence (for example \"One moment.\"). Only on voice turns, at most once per reply; the next option sets when. Needs HGA's text-to-speech engine or another streaming one. Write it in your assistant's language. Leave empty to turn it off.",
           "voice_tool_acknowledgement_timing": "As soon as the agent starts covers the whole wait, including a local model's time before its first word, but is also said before a reply that needs no tools (so prefer neutral wording such as \"One moment.\"). Before the first tool call is said only on turns that use tools, after the model has started.",
           "speaker_sensors": "Sensors that name the person a voice satellite recognized, from any integration (for example the “Speaker” sensor of Pulsar). Each sensor must belong to the satellite's device and applies only to requests from it. The agent is told who is speaking, for personalization only, and each voice keeps its own history; a voice whose name matches a person also uses that person's memories. Leave empty to turn it off.",
+          "voxprint_wait": "Allow up to 200 ms for a selected Voxprint speaker sensor that is still listening.",
           "memory_max_per_person": "How many long-term memories one person may keep. 0 means unlimited. At the limit the assistant says it is full and saves nothing new; updating an existing memory still works. Manage memories with the HGA memory card.",
           "tool_retrieval_limit": "The maximum number of tools to retrieve based on semantic similarity to the user's query.",
           "tool_relevance_threshold": "The minimum semantic similarity score (0.0 to 1.0) required for a tool to be retrieved.",
           "tool_exclusions": "Tools ticked here are never offered to the model and never executed, even if it asks for one by name. Leave empty to expose every tool of every selected API. Tools a server adds later are available by default.",
           "tool_inclusions": "Tools ticked here are always offered to the model: they are appended after vector-based tool retrieval, on top of the retrieval limit. Useful for general-purpose tools, such as web search, that similarity search may not select. The model still decides whether to use them. A tool cannot be both excluded and always included.",
           "video_analyzer_uniqueness_enabled": "Skip visually near-identical frames before VLM analysis. Warning: enabling this removes inter-frame motion context that the summary model uses to narrate movement. Only enable if a static scene generates excessive duplicates and you accept that motion continuity may be lost.",
-          "video_analyzer_event_recording_enabled": "When a ring-mqtt event_select entity publishes a signed recordingUrl with a new eventId, download the event's MP4, extract up to 8 frames with ffmpeg and analyze those instead of the retained interval snapshot, which on battery cameras can be up to 10 minutes older than the event. Needs a Ring Protect subscription (cameras without a recordingUrl keep using snapshots) and the ffmpeg binary the official Home Assistant image ships.",
+          "video_analyzer_event_recording_enabled": "When a ring-mqtt event_select entity publishes a signed recordingUrl with a new eventId, download the event's MP4, extract up to the number of frames set below (8 by default) with ffmpeg and analyze those instead of the retained interval snapshot, which on battery cameras can be up to 10 minutes older than the event. Needs a Ring Protect subscription (cameras without a recordingUrl keep using snapshots) and the ffmpeg binary the official Home Assistant image ships.",
+          "video_analyzer_recording_max_frames": "How many frames of one Ring event recording are analyzed, 1 to 8 (8 by default). Each frame is one call to the camera model, so a lower number frees the GPU sooner, for example for a voice request on the same server, at the cost of seeing less of the event. Frames are spread evenly over the clip, first and last included; a single frame is the middle one. It does not change how many notifications you get: each recording sends at most one; for that, use the notification cooldowns.",
           "video_analyzer_motion_camera_map": "One override per line: binary_sensor.X_motion: camera.Y — use this when automatic resolution picks the wrong camera. Leave blank to rely on device-based and name-based resolution.",
           "critical_action_safe_scripts": "The agent runs these scripts with no PIN, whatever their steps do. Pick only scripts you trust, such as one that passes a command to this agent to run later: that command is checked for the PIN again when it runs. A critical-action rule naming a script, or an automation its run starts that does a critical action, still asks for the PIN."
         }
@@ -554,6 +580,14 @@
     }
   },
   "issues": {
+    "feature_held_local": {
+      "title": "A feature stopped instead of moving to a cloud model provider",
+      "description": "These features ran on a local Model Provider that has been deleted, and the only providers left that could run them are cloud ones: {features}.\n\nHome Generative Agent does not move a feature from a local provider to a cloud one on its own, because conversation text, camera images or home state would then be sent to a service you did not choose for it. Each feature listed runs no model until you choose its provider: a stopped Conversation cannot answer, Camera Image Analysis does not analyse images, Conversation Summary and Embeddings stop summarising and saving memories, and a stopped Sentinel Model turns off Sentinel's triage, rule discovery and explanations. Sentinel's rules and their notifications keep working.\n\nTo fix it, open **Settings → Devices & services → Home Generative Agent**, open each feature listed and choose its Model Provider, or add a local Model Provider. This issue clears once every feature listed has a provider."
+    },
+    "model_provider_not_configured": {
+      "title": "Home Generative Agent has no Model Provider",
+      "description": "This entry has no Model Provider, so no chat, vision or embedding model runs: the conversation agent cannot answer, camera images are not analysed, and Sentinel's triage and rule discovery are off. Sentinel's rules and their notifications keep working, and so do speech-to-text and text-to-speech providers, which are set up separately. Either none has been added yet, or the last one was deleted. Earlier versions then used an Ollama server at the default address (`http://localhost:11434`) without saying so; a server now runs these features only when it is set up as a Model Provider.\n\nTo fix it, open **Settings → Devices & services → Home Generative Agent** and add a **Model Provider**. Features that lost their provider then run on the new one, except that a feature which ran on a local provider is not moved to a cloud one: a second notice lists those, and you choose their provider yourself. Open a feature (for example **Conversation**) to choose its provider and model. This issue clears as soon as the entry loads with a Model Provider."
+    },
     "database_not_configured": {
       "title": "Home Generative Agent is running without a database",
       "description": "This entry has no Database subentry, so it is running with in-memory storage only. Conversation history is lost on every reload or restart, long-term memory (conversation summaries, camera activity recall, alarm-arming consent) and face recognition (the person gallery) are unavailable, and the Sentinel baseline anomaly detector is off. Sentinel rules, notifications, and the audit trail keep working.\n\nThe Database subentry is created by **+ Setup** on the integration page: **Basic** creates it with the recommended defaults if it can connect to them, and **Advanced** ends with a **Database setup** step that tests the connection before saving. This state is reached by not running **+ Setup** after adding the integration, by **Basic** setup when it could not connect to the default database, or by closing the Advanced wizard at that final step (the features are saved before it, so the entry still loads).\n\nTo fix it, open **Settings → Devices & services → Home Generative Agent**, click **+ Setup**, choose **Advanced**, step through the features, and complete the **Database setup** form. With the bundled PostgreSQL with pgvector app the defaults (`localhost`, port `5432`, database `ha_db`, user `ha_user`) are correct. This issue clears as soon as the entry loads with a Database subentry."
@@ -623,6 +657,82 @@
     "llm_api_admin_only_selection": {
       "title": "The agent's selected LLM APIs load for admin users only",
       "description": "The **Control Home Assistant** selection holds only {apis}, which Home Assistant loads only for a conversation started by an admin user. A voice satellite, an automation, or a user who is not an admin gets \"No LLM APIs could be loaded\".\n\nTo fix it, open **Settings → Devices & services → Home Generative Agent → Configure** and also select **Assist** or another API under **Control Home Assistant**. This issue clears when the entry reloads with a selection every conversation can load."
+    },
+    "retired_openai_model": {
+      "title": "A feature runs an OpenAI model that OpenAI is shutting down",
+      "description": "On the date shown, OpenAI starts rejecting every request to these models, and the feature stops working:\n\n{features}\n\nEach line names the feature, the model it runs now, the model to pick instead, and OpenAI's shutdown date. Setup saved the default model of the time into each feature, so updating Home Generative Agent did not change it.\n\nTo fix it, open **Settings → Devices & services → Home Generative Agent**, open each feature listed (for example **Conversation**), and pick the model shown after the arrow. This issue clears when the entry reloads with no feature on these models."
+    },
+    "retired_openai_model_shut_down": {
+      "title": "A feature's OpenAI model has been shut down: its requests are failing",
+      "description": "OpenAI has shut these models down and now rejects every request to them, so these features are not working:\n\n{features}\n\nEach line names the feature, the model it runs, the model to pick instead, and the date OpenAI shut it down.\n\nTo fix it, open **Settings → Devices & services → Home Generative Agent**, open each feature listed (for example **Conversation**), and pick the model shown after the arrow. This issue clears when the entry reloads with no feature on these models."
+    },
+    "retired_openai_compatible_model": {
+      "title": "A feature on an OpenAI-compatible provider runs an OpenAI model that OpenAI is shutting down",
+      "description": "These features, or their fallbacks, reach OpenAI's own API through a provider of type **OpenAI Compatible**, with a model OpenAI stops serving on the date shown:\n\n{features}\n\nEach line names the feature and its provider (in parentheses, or after ↪ when the provider is the feature's fallback), the model it runs, the model to pick instead, and OpenAI's shutdown date. A provider of type OpenAI Compatible always uses Chat Completions, while the GPT-6 models need OpenAI's Responses API for tool calls with reasoning, and only a provider of type **OpenAI** uses it. So picking the new model on the same provider is not enough.\n\nTo fix it, open **Settings → Devices & services → Home Generative Agent** and add a Model Provider of type **OpenAI** with your API key, if you have none. Then open each feature listed (for example **Conversation**), choose that provider in place of the one in parentheses, and pick the model shown after the arrow. For a line with ↪, set the feature's fallbacks so the provider after ↪ is not among them, or delete that provider. A feature you turned off still runs its model on the provider setup picks for it, and a feature with no provider chosen falls back to any capable provider: add the feature back, or choose its provider and fallbacks, or delete the listed provider. This issue clears when the entry reloads with no feature on these models."
+    },
+    "retired_openai_compatible_model_shut_down": {
+      "title": "A feature on an OpenAI-compatible provider runs an OpenAI model that has been shut down: its requests are failing",
+      "description": "OpenAI has shut these models down and now rejects every request to them, so these features, or their fallbacks, are not working. They reach OpenAI's own API through a provider of type **OpenAI Compatible**:\n\n{features}\n\nEach line names the feature and its provider (in parentheses, or after ↪ when the provider is the feature's fallback), the model it runs, the model to pick instead, and the date OpenAI shut it down. A provider of type OpenAI Compatible always uses Chat Completions, while the GPT-6 models need OpenAI's Responses API for tool calls with reasoning, and only a provider of type **OpenAI** uses it. So picking the new model on the same provider is not enough.\n\nTo fix it, open **Settings → Devices & services → Home Generative Agent** and add a Model Provider of type **OpenAI** with your API key, if you have none. Then open each feature listed (for example **Conversation**), choose that provider in place of the one in parentheses, and pick the model shown after the arrow. For a line with ↪, set the feature's fallbacks so the provider after ↪ is not among them, or delete that provider. A feature you turned off still runs its model on the provider setup picks for it, and a feature with no provider chosen falls back to any capable provider: add the feature back, or choose its provider and fallbacks, or delete the listed provider. This issue clears when the entry reloads with no feature on these models."
+    },
+    "retired_openai_model_proxy": {
+      "title": "A feature may run an OpenAI model that OpenAI is shutting down",
+      "description": "These features run on an OpenAI-compatible server, under the name of a model that OpenAI shuts down, or has shut down, on the date shown:\n\n{features}\n\nIf that server forwards requests to OpenAI (for example LiteLLM or OpenRouter), its requests to these models fail from that date. Home Generative Agent cannot tell from here. A server that serves a model of its own under this name is not affected, and Azure OpenAI retires models on its own dates.\n\nEach line names the feature, the model it runs now, the OpenAI model to pick instead, and OpenAI's shutdown date. If the server forwards to OpenAI, open **Settings → Devices & services → Home Generative Agent**, open each feature listed (for example **Conversation**), and pick the model shown after the arrow, under the name your server gives it. A provider of type OpenAI Compatible always uses Chat Completions, and the GPT-6 models need OpenAI's Responses API for tool calls with reasoning, so for **Conversation** a provider of type **OpenAI** may be needed. If the server does not forward to OpenAI, choose **Ignore**. This issue clears when no feature runs these model names on a compatible server."
+    },
+    "retired_openai_tts_model": {
+      "title": "A text-to-speech provider uses an OpenAI speech model that OpenAI is shutting down",
+      "description": "On the date shown, OpenAI starts rejecting every request to these speech models:\n\n{features}\n\nEach line names the TTS provider, the model it has saved, the model that replaces it, and OpenAI's shutdown date. From that date, Home Generative Agent speaks with the replacement model instead, so speech keeps working. The replacement is priced differently, and it has no Fable, Nova or Onyx voice: a provider with one of those is spoken with Marin.\n\nTo switch now, or to pick the voice yourself, open **Settings → Devices & services → Home Generative Agent**, open each TTS provider listed, and pick the model shown after the arrow. This issue clears as soon as no TTS provider that calls OpenAI has these models saved."
+    },
+    "retired_openai_stt_model": {
+      "title": "A speech-to-text provider uses an OpenAI model that OpenAI is shutting down",
+      "description": "On the date shown, OpenAI starts rejecting every request to these transcription models:\n\n{features}\n\nEach line names the STT provider, the model it has saved, the model that replaces it, and OpenAI's shutdown date. From the day before that date, Home Generative Agent transcribes with the replacement model instead, so voice input keeps working. The replacement is priced differently. It cannot translate: if a provider with whisper-1 has **Translate to English** on, its speech is then transcribed in the language spoken. A Local provider with a whisper model can still translate.\n\nTo switch now, open **Settings → Devices & services → Home Generative Agent**, open each STT provider listed, and pick the model shown after the arrow. If **Translate to English** was on, turn it off and set **Language** to the language spoken, or leave it blank. This issue clears as soon as no STT provider that calls OpenAI has these models saved."
+    },
+    "sentinel_discovery_failing_timeout": {
+      "title": "Sentinel discovery keeps timing out",
+      "description": "The model Sentinel discovery runs on (**{model}**) has not answered within 60 seconds in several recent cycles. No new rules are proposed while this lasts. Sentinel's rules keep running, but alert filtering and explanations use the same model, so they may be affected too.\n\nFirst check that its server is on and reachable. If it is, the usual cause is a server too busy or too short of GPU memory: every model on the same server shares it, so a large conversation model can push Sentinel's model out and make it load again for each request. Choose a smaller model for the **Conversation** or **Sentinel Model** feature, or move one of them to another server.\n\nThis issue clears after the next cycle that finishes. To try one now, run the **home_generative_agent.trigger_sentinel_discovery** action. `discovery_last_success` on the Sentinel Health sensor says when one last finished. If you don't use rule proposals, turn off discovery in Sentinel's **Advanced** setup."
+    },
+    "sentinel_discovery_failing_llm_error": {
+      "title": "Sentinel discovery's model requests keep failing",
+      "description": "Requests from Sentinel discovery to its model (**{model}**) have failed in several recent cycles. No new rules are proposed while this lasts. Sentinel's rules keep running, but alert filtering and explanations use the same model, so they may be affected too.\n\nLook for \"Discovery LLM call failed\" in the Home Assistant log for the provider's error. Then check that the provider is reachable, its API key is valid and the model is installed or still offered.\n\nThis issue clears after the next cycle that finishes. To try one now, run the **home_generative_agent.trigger_sentinel_discovery** action. `discovery_last_success` on the Sentinel Health sensor says when one last finished. If you don't use rule proposals, turn off discovery in Sentinel's **Advanced** setup."
+    },
+    "sentinel_discovery_failing_invalid_output": {
+      "title": "Sentinel discovery can't use its model's replies",
+      "description": "The model Sentinel discovery runs on (**{model}**) has answered with an empty reply, or with something other than the JSON it was asked for, in several recent cycles. No new rules are proposed while this lasts. Sentinel's rules keep running, but alert filtering and explanations use the same model, so they may be affected too.\n\nSmall models often do this. Choose another model for the **Sentinel Model** feature (or for **Conversation**, if you have no Sentinel Model feature). Debug logging shows the start of each unusable reply.\n\nThis issue clears after the next cycle that finishes. To try one now, run the **home_generative_agent.trigger_sentinel_discovery** action. `discovery_last_success` on the Sentinel Health sensor says when one last finished. If you don't use rule proposals, turn off discovery in Sentinel's **Advanced** setup."
+    },
+    "sentinel_discovery_failing_deferred": {
+      "title": "Sentinel discovery never gets its turn on the model",
+      "description": "Conversations and camera analysis go first on a local model, and in several recent cycles they have left no time for Sentinel discovery (model: **{model}**). No new rules are proposed while this lasts. Sentinel's rules keep running, but alert filtering and explanations use the same model, so they may be affected too.\n\nAnalyze fewer camera images, or give the **Sentinel Model** feature a server of its own.\n\nThis issue clears after the next cycle that finishes. To try one now, run the **home_generative_agent.trigger_sentinel_discovery** action. `discovery_last_success` on the Sentinel Health sensor says when one last finished. If you don't use rule proposals, turn off discovery in Sentinel's **Advanced** setup."
+    },
+    "sentinel_discovery_failing_no_model": {
+      "title": "Sentinel discovery has no model to run on",
+      "description": "Sentinel discovery has had no model in several recent cycles: no provider is set up for it, or its provider did not answer, or refused the API key, when Home Generative Agent loaded. No new rules are proposed while this lasts. Sentinel's rules keep running, but alert filtering and explanations use the same model, so they may be affected too.\n\nOpen **Settings → Devices & services → Home Generative Agent** and check the provider of the **Sentinel Model** feature (or of **Conversation**, if you have no Sentinel Model feature). A provider that did not answer is tried again by itself. After changing a wrong API key, the integration reloads with it.\n\nThis issue clears after the next cycle that finishes. To try one now, run the **home_generative_agent.trigger_sentinel_discovery** action. `discovery_last_success` on the Sentinel Health sensor says when one last finished. If you don't use rule proposals, turn off discovery in Sentinel's **Advanced** setup."
+    },
+    "sentinel_discovery_failing_error": {
+      "title": "Sentinel discovery keeps failing",
+      "description": "Sentinel discovery has stopped with an unexpected error in several recent cycles, before or after asking its model. No new rules are proposed while this lasts. Sentinel's rules keep running.\n\nLook for \"Discovery cycle failed unexpectedly\" or \"Failed to build snapshot for discovery\" in the Home Assistant log, and report it with the log lines on the project's GitHub page.\n\nThis issue clears after the next cycle that finishes. To try one now, run the **home_generative_agent.trigger_sentinel_discovery** action. `discovery_last_success` on the Sentinel Health sensor says when one last finished. If you don't use rule proposals, turn off discovery in Sentinel's **Advanced** setup."
+    },
+    "sentinel_triage_failing_timeout": {
+      "title": "Sentinel alert filtering keeps timing out",
+      "description": "The model Sentinel uses to filter alerts (**{model}**) has not answered within the triage timeout in several recent runs. Until it does, every alert is sent unfiltered: none is lost, but you may get alerts triage would have held back. Rule discovery and alert explanations use the same model, so they may be affected too.\n\nFirst check that its server is on and reachable. If it is, the server may be too busy or too short of GPU memory: every model on the same server shares it, so a large conversation model can push Sentinel's model out and make it load again for each request. Choose a smaller model for the **Conversation** or **Sentinel Model** feature, or move one of them to another server. A slow or cloud model may also need a longer **Triage timeout (seconds)** in Sentinel's **Advanced** setup.\n\nThis issue clears after the next Sentinel run in which triage decides on an alert. `triage_last_success` on the Sentinel Health sensor says when it last did. If you don't want alerts filtered, turn off **Enable LLM triage of findings** in Sentinel's **Advanced** setup."
+    },
+    "sentinel_triage_failing_llm_error": {
+      "title": "Sentinel alert filtering's model requests keep failing",
+      "description": "Requests from Sentinel's alert filtering (triage) to its model (**{model}**) have failed in several recent runs. Until it does, every alert is sent unfiltered: none is lost, but you may get alerts triage would have held back. Rule discovery and alert explanations use the same model, so they may be affected too.\n\nLook for \"Triage LLM call failed\" in the Home Assistant log for the provider's error. Then check that the provider is reachable, its API key is valid and the model is installed or still offered.\n\nThis issue clears after the next Sentinel run in which triage decides on an alert. `triage_last_success` on the Sentinel Health sensor says when it last did. If you don't want alerts filtered, turn off **Enable LLM triage of findings** in Sentinel's **Advanced** setup."
+    },
+    "sentinel_triage_failing_invalid_output": {
+      "title": "Sentinel alert filtering can't use its model's replies",
+      "description": "The model Sentinel uses to filter alerts (**{model}**) has answered with an empty reply, or with something other than the JSON it was asked for, in several recent runs. Until it does, every alert is sent unfiltered: none is lost, but you may get alerts triage would have held back. Rule discovery and alert explanations use the same model, so they may be affected too.\n\nSmall models often do this. Choose another model for the **Sentinel Model** feature (or for **Conversation**, if you have no Sentinel Model feature).\n\nThis issue clears after the next Sentinel run in which triage decides on an alert. `triage_last_success` on the Sentinel Health sensor says when it last did. If you don't want alerts filtered, turn off **Enable LLM triage of findings** in Sentinel's **Advanced** setup."
+    },
+    "sentinel_triage_failing_deferred": {
+      "title": "Sentinel alert filtering never gets its turn on the model",
+      "description": "Conversations and camera analysis go first on a local model, and in several recent runs they have left no time for Sentinel's alert filtering (model: **{model}**). Until it does, every alert is sent unfiltered: none is lost, but you may get alerts triage would have held back. Rule discovery and alert explanations use the same model, so they may be affected too.\n\nAnalyze fewer camera images, or give the **Sentinel Model** feature a server of its own.\n\nThis issue clears after the next Sentinel run in which triage decides on an alert. `triage_last_success` on the Sentinel Health sensor says when it last did. If you don't want alerts filtered, turn off **Enable LLM triage of findings** in Sentinel's **Advanced** setup."
+    },
+    "sentinel_triage_failing_no_model": {
+      "title": "Sentinel alert filtering has no model to run on",
+      "description": "Sentinel's alert filtering (triage) has had no model in several recent runs: its provider did not answer, or refused the API key, when Home Generative Agent loaded. Until it does, every alert is sent unfiltered: none is lost, but you may get alerts triage would have held back. Rule discovery and alert explanations use the same model, so they may be affected too.\n\nOpen **Settings → Devices & services → Home Generative Agent** and check the provider of the **Sentinel Model** feature (or of **Conversation**, if you have no Sentinel Model feature). A provider that did not answer is tried again by itself. After changing a wrong API key, the integration reloads with it.\n\nThis issue clears after the next Sentinel run in which triage decides on an alert. `triage_last_success` on the Sentinel Health sensor says when it last did. If you don't want alerts filtered, turn off **Enable LLM triage of findings** in Sentinel's **Advanced** setup."
+    },
+    "sentinel_rule_cannot_fire": {
+      "title": "An approved Sentinel rule names a missing entity",
+      "description": "These approved Sentinel rules have each been missing an entity for at least an hour. Home Assistant has no state for the entities listed:\n\n{rules}\n\nMost rules need every entity they name and cannot fire until each has a state again. A rule for open doors or windows, or for motion while everyone is away, that watches several sensors goes on watching the others, and no longer watches the ones listed here. A renamed, re-paired, disabled or removed entity has no state, and a rule keeps the entity ID it was approved with.\n\nTo fix it, restore the entity (rename it back, or enable it again). If it now has another entity ID or is gone for good, open the Sentinel card, deactivate the rule and approve a new one for the current entities. This notice clears on Sentinel's next run after every listed rule has all its entities again or has been deactivated."
     }
   }
 }

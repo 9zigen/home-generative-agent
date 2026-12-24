@@ -9,15 +9,21 @@ from typing import TYPE_CHECKING, Any, Final
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from custom_components.home_generative_agent.const import (
+    LOW_BATTERY_SENSORS_TEMPLATE,
+    SENTINEL_EXPLAIN_NUM_PREDICT,
+)
 from custom_components.home_generative_agent.core.utils import (
     SENTINEL_ADMISSION_TIMEOUT_S,
     SentinelLLMDeferredError,
     extract_final,
+    reply_cut_at_output_limit,
     run_sentinel_model_call,
 )
 from custom_components.home_generative_agent.sentinel.models import (
     RULE_NAMED_TEMPLATES,
     SEMANTIC_KEY_SLUG_PREFIX,
+    SWITCHED_ON_AGAIN_EVIDENCE_KEY,
     enrolled_people,
     subject_entity,
 )
@@ -69,6 +75,8 @@ class LLMExplainer:
         # No MAC, IP, or hostname reaches the model, whichever rule built the
         # evidence (docs/network-security-plan.md, Privacy of the Audit).
         evidence = redact_network_identifiers(finding.evidence)
+        # Bookkeeping for suppression, not something to explain (#789).
+        evidence.pop(SWITCHED_ON_AGAIN_EVIDENCE_KEY, None)
         if self._response_language and finding.is_sensitive:
             # Deterministic privacy boundary for translated explanations:
             # notifier._redact_if_sensitive matches recognized_people names
@@ -115,6 +123,7 @@ class LLMExplainer:
                 admission_timeout_s=SENTINEL_ADMISSION_TIMEOUT_S,
                 call_timeout_s=_EXPLAIN_LLM_TIMEOUT_S,
                 health_stats=self._health_stats,
+                output_limit=SENTINEL_EXPLAIN_NUM_PREDICT,
             )
         except SentinelLLMDeferredError as err:
             LOGGER.debug("LLM explanation deferred: %s", err)
@@ -137,7 +146,14 @@ class LLMExplainer:
         if not content:
             return None
         text = extract_final(content).replace("**", "").replace("`", "")
-        if not text or len(text) > MAX_EXPLANATION_CHARS:
+        # A reply that ran out of output stops mid-sentence, or inside
+        # reasoning the model should not have written (#1065): treated like
+        # an over-long one, never shown cut short.
+        if (
+            not text
+            or len(text) > MAX_EXPLANATION_CHARS
+            or reply_cut_at_output_limit(result)
+        ):
             # _compact_fallback is English. When a response language is set it
             # is not a translation, and returning it would let vague English
             # outrank the notifier's precise deterministic copy. Report the
@@ -196,7 +212,8 @@ _KNOWN_TYPE_LABELS = {
     "zwave_inclusion_active": "Z-Wave inclusion is active",
     "radio_coordinator_update_pending": "Radio coordinator update available",
     "appliance_power_duration": "Appliance power duration",
-    "low_battery_sensors": "Low battery",
+    "plug_on_while_away": "Plug left on while away",
+    LOW_BATTERY_SENSORS_TEMPLATE: "Low battery",
     "entity_state_duration": "Unchanged too long",
     "motion_detected_at_night_while_alarm_disarmed": "Motion at night, alarm disarmed",
     "alarm_state_mismatch": "Alarm state mismatch",
@@ -216,6 +233,14 @@ _KNOWN_TYPE_LABELS = {
     "unavailable_sensors_while_home": "Sensor unavailable while home",
     "unknown_person_camera_no_home": "Unknown person on camera while away",
     "unknown_person_camera_when_home": "Unknown person on camera while home",
+    "unknown_person_camera_night_home": (
+        "Unknown person on camera at night while home"
+    ),
+    "camera_missing_snapshot_night_home": (
+        "Camera without a snapshot at night while home"
+    ),
+    "phone_battery_low_at_night_home": "Phone battery low at night while home",
+    "vehicle_detected_near_camera_home": "Vehicle on camera while home",
     "unlocked_lock_when_home": "Door lock unlocked while home",
     "unlocked_lock_while_away": "Door lock unlocked while away",
 }
@@ -233,9 +258,16 @@ def _display_type(finding: AnomalyFinding) -> str:
     template label so explanations never show raw candidate slugs
     (issue #516 review).
     """
+    template_id = str(finding.evidence.get("template_id") or "")
+    if (
+        template_id == "sensor_threshold_condition"
+        and finding.evidence.get("below") is True
+    ):
+        # A low-side rule (#958): "above threshold" would say the opposite.
+        # Before the type lookup, which a rule named after the template hits.
+        return "Sensor below threshold"
     if finding.type in _KNOWN_TYPE_LABELS:
         return _KNOWN_TYPE_LABELS[finding.type]
-    template_id = str(finding.evidence.get("template_id") or "")
     if template_id in _KNOWN_TYPE_LABELS:
         # A custom rule's own name is its only description (see notifier).
         if template_id in RULE_NAMED_TEMPLATES and not finding.type.startswith(

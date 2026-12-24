@@ -10,13 +10,20 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
-from homeassistant.const import EVENT_STATE_CHANGED, STATE_UNAVAILABLE
-from homeassistant.core import callback
+from homeassistant.const import (
+    EVENT_STATE_CHANGED,
+    STATE_HOME,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+)
+from homeassistant.core import Context, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.util import dt as dt_util
 
+from custom_components.home_generative_agent.audit.store import NOT_TRIED_STATUSES
 from custom_components.home_generative_agent.const import (
     ACTION_POLICY_AUTO_EXECUTE,
     CONF_EXPLAIN_ENABLED,
@@ -24,13 +31,17 @@ from custom_components.home_generative_agent.const import (
     CONF_SENTINEL_APPLIANCE_POWER_THRESHOLD_W,
     CONF_SENTINEL_AUTH_IP_RETENTION_DAYS,
     CONF_SENTINEL_AUTO_EXEC_CANARY_MODE,
+    CONF_SENTINEL_AUTO_EXECUTE_ALLOWED_SERVICES,
     CONF_SENTINEL_AUTONOMY_LEVEL,
+    CONF_SENTINEL_AWAY_PLUG_DELAY_MIN,
+    CONF_SENTINEL_AWAY_PLUGS,
     CONF_SENTINEL_BASELINE_DOW_MIN_SAMPLES,
     CONF_SENTINEL_BASELINE_DRIFT_THRESHOLD_PCT,
     CONF_SENTINEL_BASELINE_SUSTAINED_MINUTES,
     CONF_SENTINEL_BASELINE_WEEKLY_PATTERNS,
     CONF_SENTINEL_CAMERA_ENTRY_LINKS,
     CONF_SENTINEL_COOLDOWN_MINUTES,
+    CONF_SENTINEL_ENABLED,
     CONF_SENTINEL_ENTITY_COOLDOWN_MINUTES,
     CONF_SENTINEL_HA_TOKEN_STALE_DAYS,
     CONF_SENTINEL_INTERVAL_SECONDS,
@@ -54,10 +65,12 @@ from custom_components.home_generative_agent.const import (
     RECOMMENDED_SENTINEL_APPLIANCE_POWER_THRESHOLD_W,
     RECOMMENDED_SENTINEL_AUTH_IP_RETENTION_DAYS,
     RECOMMENDED_SENTINEL_AUTO_EXEC_CANARY_MODE,
+    RECOMMENDED_SENTINEL_AWAY_PLUG_DELAY_MIN,
     RECOMMENDED_SENTINEL_BASELINE_DOW_MIN_SAMPLES,
     RECOMMENDED_SENTINEL_BASELINE_DRIFT_THRESHOLD_PCT,
     RECOMMENDED_SENTINEL_BASELINE_SUSTAINED_MINUTES,
     RECOMMENDED_SENTINEL_BASELINE_WEEKLY_PATTERNS,
+    RECOMMENDED_SENTINEL_ENABLED,
     RECOMMENDED_SENTINEL_HA_TOKEN_STALE_DAYS,
     RECOMMENDED_SENTINEL_NETWORK_AUDIT_SHARE_DETAILS,
     RECOMMENDED_SENTINEL_NETWORK_ENABLED,
@@ -72,6 +85,9 @@ from custom_components.home_generative_agent.const import (
     SENTINEL_SEVERITIES,
     SENTINEL_TRIAGE_CALL_GAP_S,
     SIGNAL_SENTINEL_RUN_COMPLETE,
+)
+from custom_components.home_generative_agent.core.rule_sensor_guard import (
+    async_sync_rule_cannot_fire_issue,
 )
 from custom_components.home_generative_agent.core.stop_latch import StopLatch
 from custom_components.home_generative_agent.core.utils import (
@@ -93,6 +109,10 @@ from custom_components.home_generative_agent.snapshot.network import (
     async_collect_auth_observation,
     radio_cap,
 )
+from custom_components.home_generative_agent.snapshot.presence import (
+    person_at_home,
+    zone_states,
+)
 from custom_components.home_generative_agent.snapshot.radio import (
     is_z2m_permit_join_entry,
 )
@@ -108,6 +128,7 @@ from .correlator import SentinelCorrelator
 from .dynamic_rules import RuleSensorLogs, evaluate_dynamic_rules
 from .execution import (
     MIN_AUTO_EXECUTE_LEVEL,
+    ExecutionState,
     SentinelExecutionService,
     executable_actions,
     is_callable_action,
@@ -116,7 +137,13 @@ from .execution import (
 from .hvac_context import apply_hvac_context
 from .lock_enrichment import async_enrich_lock_last_changed
 from .logging_utils import RepeatingLogLimiter
-from .models import SEVERITY_RANK, AnomalyFinding, CompoundFinding, FindingAction
+from .models import (
+    SEVERITY_RANK,
+    STATE_AFTER_SERVICE,
+    AnomalyFinding,
+    CompoundFinding,
+    FindingAction,
+)
 from .network_audit import NetworkAuditReport, build_report, empty_report
 from .network_inventory import (
     ROUTER_SOURCE,
@@ -126,6 +153,8 @@ from .network_inventory import (
 )
 from .notifier import (
     AlsoPartners,
+    action_line,
+    any_call_made,
     canary_line,
     is_security_copy,
     related_findings_line,
@@ -171,6 +200,7 @@ from .rules.network_upnp_port_mapping_added import NetworkUpnpPortMappingAddedRu
 from .rules.open_entry_while_away import OpenEntryWhileAwayRule
 from .rules.pet_detected_at_night_no_occupancy import PetDetectedAtNightNoOccupancyRule
 from .rules.phone_battery_low_at_night import PhoneBatteryLowAtNightRule
+from .rules.plug_on_while_away import PlugOnWhileAwayRule
 from .rules.radio_coordinator_update_pending import RadioCoordinatorUpdatePendingRule
 from .rules.radio_new_device_joined import RadioNewDeviceJoinedRule
 from .rules.security_device_unavailable import SecurityDeviceUnavailableRule
@@ -182,8 +212,10 @@ from .rules.zigbee_permit_join_open import ZigbeePermitJoinOpenRule
 from .rules.zwave_inclusion_active import ZwaveInclusionActiveRule
 from .rules.zwave_insecure_security_class import ZwaveInsecureSecurityClassRule
 from .suppression import (
+    SUPPRESSION_REASON_ACTION_BEFORE_NOTICE,
     SUPPRESSION_REASON_AUTONOMY_PASSIVE,
     SUPPRESSION_REASON_ENTITY_COOLDOWN,
+    SUPPRESSION_REASON_NO_LONGER_DUE,
     SUPPRESSION_REASON_NOT_SUPPRESSED,
     SUPPRESSION_REASON_NOTIFIER_DUPLICATE,
     SUPPRESSION_REASON_PENDING_PROMPT,
@@ -195,6 +227,7 @@ from .suppression import (
     SuppressionManager,
     cooldown_stamps,
     false_alarm_cooldown,
+    prompt_is_dismissal,
     purge_expired_prompts,
     register_device_cooldown,
     register_finding,
@@ -205,11 +238,13 @@ from .suppression import (
     should_suppress,
 )
 from .triage import (
+    TRIAGE_HEALTH_KEYS,
     TRIAGE_REASON_CAP,
     TRIAGE_REASON_DEFERRED,
     TRIAGE_SUPPRESS,
     SentinelTriageService,
     TriageDecision,
+    battery_at_floor,
     triage_memo_key,
 )
 from .trigger_scheduler import SentinelTriggerScheduler, TriggerRecord
@@ -316,6 +351,18 @@ _AUTONOMY_OVERRIDES: dict[str, tuple[int, datetime]] = {}
 # applies, so a level-3 override cannot outlive a lowered configuration and a
 # muted one cannot outlive a raised one.
 _OVERRIDE_BASES: dict[str, int] = {}
+# entry_id -> what the hourly action limit and the idempotency window count.
+# Here, like the overrides, so an options save (a reload) does not start the
+# hour again (#789). In memory only: a restart does.
+_EXECUTION_STATES: dict[str, ExecutionState] = {}
+
+
+def forget_entry(entry_id: str) -> None:
+    """Drop what is kept per entry across reloads, once the entry is removed."""
+    _AUTONOMY_OVERRIDES.pop(entry_id, None)
+    _OVERRIDE_BASES.pop(entry_id, None)
+    _EXECUTION_STATES.pop(entry_id, None)
+
 
 # ---------------------------------------------------------------------------
 # Entity → anomaly-type mapping for event-driven triggering
@@ -394,7 +441,7 @@ def _is_cyclical(entity_id: str, friendly_name: str) -> bool:
 class SentinelEngine:
     """Periodic sentinel evaluation loop."""
 
-    def __init__(  # noqa: PLR0913
+    def __init__(  # noqa: PLR0913, PLR0915
         self,
         hass: HomeAssistant,
         options: dict[str, object],
@@ -483,7 +530,18 @@ class SentinelEngine:
         self._stop_event = asyncio.Event()
         self._correlator = SentinelCorrelator()
         self._trigger_scheduler = SentinelTriggerScheduler()
-        self._execution_service = SentinelExecutionService(dict(options), hass=hass)
+        self._execution_service = SentinelExecutionService(
+            dict(options),
+            hass=hass,
+            state=(
+                _EXECUTION_STATES.setdefault(entry_id, ExecutionState())
+                if entry_id
+                else None
+            ),
+        )
+        self._execution_service.is_stopped = self.actions_stopped
+        # A stop or resume of automatic actions not yet written to storage.
+        self._stop_unsaved = False
         self._log_limiter = RepeatingLogLimiter(LOGGER)
         self._rule_entity_exclusions = _parse_rule_entity_exclusions(
             options.get(CONF_SENTINEL_RULE_ENTITY_EXCLUSIONS)
@@ -499,6 +557,23 @@ class SentinelEngine:
                 "event-driven triggering (evaluation falls back to polling).",
                 len(self._rule_entity_exclusions),
             )
+        # Kept by name: its plug list wakes the engine, and its trip schedules
+        # one run for when the wait ends (#789).
+        self._plug_rule = PlugOnWhileAwayRule(
+            plugs=_text_items(options.get(CONF_SENTINEL_AWAY_PLUGS)),
+            delay_min=_coerce_int(
+                options.get(CONF_SENTINEL_AWAY_PLUG_DELAY_MIN),
+                default=RECOMMENDED_SENTINEL_AWAY_PLUG_DELAY_MIN,
+            ),
+            is_entity_excluded=self._entity_excluded_for_type,
+            dry_run_in_force=self._dry_run_in_force,
+        )
+        self._plug_wake: Callable[[], None] | None = None
+        self._plug_wake_at: datetime | None = None
+        # Contexts automations and scripts started lately, by id, with when:
+        # a plug they switch on is not someone's new event (#789). An
+        # automation a timer triggers has no parent context to tell.
+        self._automated_contexts: dict[str, datetime] = {}
         self._rules: list[StaticRule] = []
         self._rules.extend(
             [
@@ -514,6 +589,7 @@ class SentinelEngine:
                         default=RECOMMENDED_SENTINEL_APPLIANCE_DURATION_MIN,
                     ),
                 ),
+                self._plug_rule,
                 CameraEntryUnsecuredRule(
                     camera_entry_links=cast(
                         "dict[str, list[str]]",
@@ -686,8 +762,11 @@ class SentinelEngine:
         current_level = self.get_autonomy_level(entry_id)
         base_level = self._base_autonomy_level()
         pin_verified = False
+        # Ending a stop of automatic actions is an increase, whatever the
+        # level in force says: the stop outlives the lowered level (#789).
+        resuming = level >= MIN_AUTO_EXECUTE_LEVEL and self.actions_stopped()
         # Returning to the configured level after lowering it is not an increase.
-        if require_pin and level > max(current_level, base_level):
+        if require_pin and (level > max(current_level, base_level) or resuming):
             self._require_stored_pin()
             if not pin:
                 msg = (
@@ -713,6 +792,10 @@ class SentinelEngine:
             expires_at = min(expires_at, existing[1])
         _AUTONOMY_OVERRIDES[entry_id] = (level, expires_at)
         _OVERRIDE_BASES[entry_id] = base_level
+        self._set_actions_stopped(level, base_level)
+        if level < 1:
+            # Triage stops with it; its notice must not stay up (#1195).
+            self._hide_triage_issue()
         # Level 0 silences every finding alert until it ends: say so louder.
         LOGGER.log(
             logging.WARNING if level == 0 else logging.INFO,
@@ -721,6 +804,115 @@ class SentinelEngine:
             entry_id,
             expires_at.isoformat(),
         )
+
+    def _set_actions_stopped(self, level: int, base_level: int) -> None:
+        """
+        Stop automatic actions on a level under 2, resume them on 2 or 3.
+
+        Lowering the level is the emergency stop. The lowered level ends
+        after its duration, or with a restart, and the configured level 2 or
+        3 would then act again with nobody having said so. So the stop is
+        kept apart from the level and saved: alerts come back when the
+        lowered level ends, actions only when a level of 2 or 3 is set by
+        this service again, or the configured level is changed.
+        """
+        state = self._suppression.state
+        if level < MIN_AUTO_EXECUTE_LEVEL <= base_level:
+            stopped = {"at": dt_util.utcnow().isoformat(), "base": base_level}
+        elif level >= MIN_AUTO_EXECUTE_LEVEL:
+            stopped = {}
+        else:
+            return
+        if stopped and self.actions_stopped():
+            # Stopped again while stopped: the first time is kept. The stop
+            # in force, not any record: one left from another configured
+            # level must not keep a new stop from being set.
+            return
+        if not stopped and not state.actions_stopped:
+            return
+        was_stopped = self.actions_stopped()
+        state.actions_stopped = stopped
+        # Saved by the caller (see async_save_stop): this is not a coroutine.
+        self._stop_unsaved = True
+        if bool(stopped) != was_stopped:
+            LOGGER.warning(
+                "Sentinel automatic actions %s for entry %s.",
+                "stopped until a level of 2 or 3 is set again"
+                if stopped
+                else "resumed",
+                self._entry_id,
+            )
+
+    def actions_stopped(self) -> bool:
+        """
+        Return True while a stop of automatic actions is in force.
+
+        A stop set over a configured level that has since changed no longer
+        applies, like an override (#783): setting the level in the options
+        is saying what Sentinel may do. A record whose level cannot be read
+        (a hand-edited file) is in force at every level.
+        """
+        stopped = self._suppression.state.actions_stopped
+        if not stopped:
+            return False
+        base = stopped.get("base")
+        if isinstance(base, bool) or not isinstance(base, int):
+            return True
+        return base == self._base_autonomy_level()
+
+    async def async_save_stop(self) -> bool:
+        """
+        Save a stop or resume of automatic actions; False when it was not saved.
+
+        A stop that is not saved holds only until a restart, so the caller
+        must say so. Tried again on every call until a save succeeds.
+        """
+        if not self._stop_unsaved:
+            return True
+        if await self._suppression.async_save():
+            self._stop_unsaved = False
+            return True
+        LOGGER.error(
+            "Sentinel could not save that automatic actions are %s for entry %s; "
+            "a restart will forget it.",
+            "stopped" if self.actions_stopped() else "resumed",
+            self._entry_id,
+        )
+        return False
+
+    def _settle_stop_at_start(self) -> None:
+        """
+        Bring the stored stop in line with the configured level, at start.
+
+        A record left from another configured level is dropped: left there
+        it would come back into force if the level were ever set back. When
+        the stored state could not be read, a stop may have been lost with
+        it, so one is set: the next save would replace the unread file.
+        """
+        state = self._suppression.state
+        base = self._base_autonomy_level()
+        if state.actions_stopped and not self.actions_stopped():
+            state.actions_stopped = {}
+            self._stop_unsaved = True
+        elif (
+            getattr(self._suppression, "load_failed", False)
+            and base >= MIN_AUTO_EXECUTE_LEVEL
+            and not state.actions_stopped
+        ):
+            state.actions_stopped = {
+                "at": dt_util.utcnow().isoformat(),
+                "base": base,
+                "why": "state_unreadable",
+            }
+            self._stop_unsaved = True
+            LOGGER.warning(
+                "Sentinel's saved state could not be read, so a stop of "
+                "automatic actions may have been lost: they are stopped for "
+                "entry %s.",
+                self._entry_id,
+            )
+        if self._stop_unsaved:
+            self._hass.async_create_task(self.async_save_stop())
 
     def _require_stored_pin(self) -> tuple[str, str]:
         """
@@ -779,6 +971,36 @@ class SentinelEngine:
         # reads as the default.
         return autonomy_level(self._options.get(CONF_SENTINEL_AUTONOMY_LEVEL))
 
+    def _warn_idle_dry_run(self) -> None:
+        """Say at start why a dry run that is on can report nothing (#789)."""
+        if not self._options.get(CONF_SENTINEL_AUTO_EXEC_CANARY_MODE):
+            return
+        missing = [
+            text
+            for lacking, text in (
+                (
+                    self._base_autonomy_level() < MIN_AUTO_EXECUTE_LEVEL,
+                    "the configured autonomy level is under 2",
+                ),
+                (
+                    not self._options.get(CONF_SENTINEL_AUTO_EXECUTE_ALLOWED_SERVICES),
+                    "no automatic action is allowed",
+                ),
+                (
+                    not _text_items(self._options.get(CONF_SENTINEL_AWAY_PLUGS)),
+                    "no plug is listed to watch while everyone is away",
+                ),
+            )
+            if lacking
+        ]
+        if missing:
+            LOGGER.warning(
+                "Sentinel's dry run of automatic actions is on for entry %s but "
+                "will report nothing: %s. See Sentinel's Advanced setup.",
+                self._entry_id,
+                "; ".join(missing),
+            )
+
     def autonomy_status(self) -> dict[str, Any]:
         """
         Return the level in force and when an override of it ends, if one does.
@@ -787,8 +1009,14 @@ class SentinelEngine:
         Sentinel is visible rather than only logged (#783).
         """
         if not self._entry_id:
-            return {"autonomy_level": None, "autonomy_override_expires": None}
+            return {
+                "autonomy_level": None,
+                "autonomy_override_expires": None,
+                "automatic_actions_stopped": False,
+                "automatic_actions_allowed": False,
+            }
         level = self.get_autonomy_level(self._entry_id)
+        stopped = self.actions_stopped()
         override = _AUTONOMY_OVERRIDES.get(self._entry_id)
         # Only an override in force: a stopped engine keeps a stale one it
         # does not apply, and must not show its expiry next to another level.
@@ -803,7 +1031,54 @@ class SentinelEngine:
             "autonomy_override_expires": (
                 override[1].isoformat() if override and applies else None
             ),
+            "automatic_actions_stopped": stopped,
+            # What the level in force, a stop and the saved state allow,
+            # whatever the configured level: lowering a level raised only by the service
+            # sets no saved stop, yet ends actions as surely (#789). The
+            # allowed actions, the hourly limit and the dry run decide the
+            # rest.
+            "automatic_actions_allowed": (
+                level >= MIN_AUTO_EXECUTE_LEVEL
+                and not stopped
+                # Saved state that cannot be written runs as level 0.
+                and not self._suppression.is_read_only
+            ),
         }
+
+    def _end_triage_run(self) -> None:
+        """Record the run's triage outcome; never let that end the run loop."""
+        if self._triage_service is None:
+            return
+        try:
+            self._triage_service.end_run()
+            if self._triage_off():
+                # Not running: no run would clear a notice from before (#1195).
+                self._triage_service.hide_issue()
+        except Exception:
+            # Only bookkeeping: alerts went out either way (#1188).
+            LOGGER.exception("Could not record how this run's triage went.")
+
+    def _triage_off(self) -> bool:
+        """Return True while the level in force runs no triage (under 1)."""
+        if self._suppression.is_read_only:
+            # Read-only saved state runs as level 0.
+            return True
+        return bool(self._entry_id) and self.get_autonomy_level(self._entry_id) < 1
+
+    def _hide_triage_issue(self) -> None:
+        """Take triage's notice down now that it is off; never raise (#1195)."""
+        if self._triage_service is None:
+            return
+        try:
+            self._triage_service.hide_issue()
+        except Exception:
+            LOGGER.exception("Could not clear the triage notice.")
+
+    def triage_health(self) -> dict[str, Any]:
+        """Return how triage's runs have been ending (#1188), None when off."""
+        if self._triage_service is None:
+            return dict.fromkeys(TRIAGE_HEALTH_KEYS)
+        return self._triage_service.health()
 
     def owed_status(self) -> dict[str, Any]:
         """
@@ -1284,9 +1559,13 @@ class SentinelEngine:
         trigger_source: str,
         *,
         constituent_reasons: dict[str, str] | None = None,
+        audit: bool = True,
     ) -> bool:
         """
         Stop a dispatch that level 0 overtook, undoing what it already wrote.
+
+        Never one whose action ran (``_announce_at_level_zero``).
+        ``audit=False`` when an action's record already says so.
 
         The cooldowns and prompt were registered before triage and the
         explanation ran; left in place they would mute other devices of the
@@ -1307,6 +1586,7 @@ class SentinelEngine:
             window,
             trigger_source,
             constituent_reasons=constituent_reasons,
+            audit=audit,
         )
 
     def _canary_kwargs(
@@ -1315,7 +1595,512 @@ class SentinelEngine:
         """Return the dry-run line for a finding canary mode would have run."""
         if not canary_would_execute:
             return {}
-        return {"canary_line": canary_line(executable_actions(finding), self._hass)}
+        return {
+            "canary_line": canary_line(
+                executable_actions(finding),
+                self._hass,
+                away_min=_away_minutes(finding),
+            )
+        }
+
+    def _notice_kwargs(
+        self,
+        finding: AnomalyFinding,
+        *,
+        canary_would_execute: bool | None,
+        action_outcome: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Return the lines saying what Sentinel would have done, or did (#789)."""
+        kwargs: dict[str, Any] = dict(
+            self._canary_kwargs(finding, canary_would_execute=canary_would_execute)
+        )
+        if action_outcome is not None:
+            if (
+                line := action_line(
+                    action_outcome, self._hass, away_min=_away_minutes(finding)
+                )
+            ) is not None:
+                kwargs["action_line"] = line
+            if action_outcome["status"] == "success" and not any(
+                result.get("not_confirmed") for result in action_outcome["actions"]
+            ):
+                # Every action ran and shows: the push offers no button to run
+                # them again, and one to put them back.
+                kwargs["acted"] = True
+        return kwargs
+
+    def leave_on(self, entity_ids: list[str]) -> None:
+        """
+        Leave devices an Undo turned back on alone, as the user asked.
+
+        Only while everyone is away: with someone home there is no trip to
+        leave them alone for, and the entry would carry into the next one.
+        """
+        if self._everyone_away_now():
+            self._plug_rule.leave_on(entity_ids)
+
+    def undo_allowed(self, away_since: str | None) -> bool:
+        """
+        Return False for an Undo of an action taken on an earlier trip.
+
+        Everyone came home and left again since: turning the plug on now
+        would be in an empty home the alert was not about. With someone home,
+        or on the same trip, the Undo stands.
+        """
+        started = self._plug_rule.trip_start
+        return started is None or started.isoformat() == away_since
+
+    def undo_block_reason(self, calls: dict[str, list[str]]) -> str | None:
+        """Return why an Undo may not make *calls*, or None (#831)."""
+        return self._execution_service.reverse_calls_block_reason(calls)
+
+    async def async_run_on_tap(
+        self, finding: AnomalyFinding, user_id: str | None = None
+    ) -> dict[str, Any]:
+        """
+        Make *finding*'s stored calls for an Execute tap (#789).
+
+        The finding's own actions, not a model's reading of the alert: the
+        targets an automatic action would have had. The tap is the user's
+        decision, so the level, the allowlist, the hourly limit and the
+        emergency stop do not apply, and nothing is counted against the
+        limit. The floor does (``tap_block_reason``): what needs a person is
+        left to the conversation, where the PIN gate can let it through.
+
+        The alert may be hours old: its condition is read again from live
+        state first (``_no_longer_due``), as the conversation agent did
+        before it acted. Someone home, or a trip that has ended, means the
+        alert is answered and nothing is called.
+
+        Returns an action outcome; ``status`` is ``blocked`` when the floor
+        refused it, ``no_longer_due`` when the alert no longer holds, each
+        with a ``reason``.
+        """
+
+        def _not_run(status: str, reason: str) -> dict[str, Any]:
+            # A refusal by the floor is worth a look; an alert that ended is
+            # the expected answer to a late tap.
+            LOGGER.log(
+                logging.WARNING if status == "blocked" else logging.INFO,
+                "Sentinel did not run the Execute tap on finding %s: %s.",
+                finding.anomaly_id,
+                reason,
+            )
+            return {
+                "status": status,
+                "reason": reason,
+                **(
+                    {"reason_code": _no_longer_due_code(reason)}
+                    if status == "no_longer_due"
+                    else {}
+                ),
+                "actions": [
+                    {
+                        "service": action.service,
+                        "entity_ids": list(action.entity_ids),
+                        "status": "stopped",
+                        "error": f"not called: {reason}",
+                    }
+                    for action in executable_actions(finding)
+                ],
+            }
+
+        if (reason := self._execution_service.tap_block_reason(finding)) is not None:
+            return _not_run("blocked", reason)
+        if (reason := self._no_longer_due(finding)) is not None:
+            return _not_run("no_longer_due", reason)
+        ended: list[str] = []
+
+        def refuses(effect: str) -> bool:
+            # A stopping engine (nothing may act on options being replaced,
+            # #988), or the alert ended between the check and the call.
+            if self._stopping(effect):
+                return True
+            if (reason := self._no_longer_due(finding)) is not None:
+                ended.append(reason)
+                return True
+            return False
+
+        outcome = await _auto_execute_finding(
+            self._hass,
+            finding,
+            None,
+            refuses=refuses,
+            context=Context(user_id=user_id),
+        )
+        if ended:
+            # Why the calls after it were not made.
+            outcome["reason"] = ended[0]
+            outcome["reason_code"] = _no_longer_due_code(ended[0])
+            if not any_call_made(outcome):
+                outcome["status"] = "no_longer_due"
+        elif not any_call_made(outcome):
+            # Sentinel stopping: with no phone to tell, the log says why.
+            LOGGER.warning(
+                "Sentinel did not run the Execute tap on finding %s: %s.",
+                finding.anomaly_id,
+                outcome.get("status"),
+            )
+        outcome["finished_at"] = dt_util.utcnow().isoformat()
+        await self._confirm(outcome)
+        return outcome
+
+    async def _confirm(self, action_outcome: dict[str, Any] | None) -> None:
+        """
+        Note on *action_outcome* the targets that do not show the change (#789).
+
+        A call Home Assistant answered is no proof the device acted. Read
+        once the alert is about to go out, after the cooldown was saved, and
+        once more after a short wait for a device that reports late. The
+        alert then says so and keeps its Execute button.
+        """
+        if action_outcome is None:
+            return
+
+        def _pending() -> dict[int, list[str]]:
+            pending: dict[int, list[str]] = {}
+            for index, result in enumerate(action_outcome["actions"]):
+                expected = STATE_AFTER_SERVICE.get(result.get("service", ""))
+                if result.get("status") != "ok" or expected is None:
+                    continue
+                late = [
+                    entity_id
+                    for entity_id in result["entity_ids"]
+                    if getattr(self._hass.states.get(entity_id), "state", None)
+                    != expected
+                ]
+                if late:
+                    pending[index] = late
+            return pending
+
+        if not _pending():
+            return
+        await asyncio.sleep(_ACTION_CONFIRM_WAIT_S)
+        for index, late in _pending().items():
+            action_outcome["actions"][index]["not_confirmed"] = late
+            LOGGER.warning(
+                "Sentinel ran %s, but %s did not report the change within %g s.",
+                action_outcome["actions"][index]["service"],
+                ", ".join(late),
+                _ACTION_CONFIRM_WAIT_S,
+            )
+
+    def _no_longer_due(self, finding: AnomalyFinding) -> str | None:  # noqa: PLR0911
+        """
+        Return why *finding*'s action must not run now, or None (#789).
+
+        The finding was built from the run's snapshot, and triage, an
+        explanation and the notifier of earlier findings may all have run
+        since. The plug rule's condition is read again from live state: with
+        someone home, or someone whose location is not known, no plug is
+        turned off, and the finding goes out as an alert.
+        """
+        if finding.type != PlugOnWhileAwayRule.rule_id:
+            return None
+        # Someone who came home and left again since the finding was built
+        # ended its trip: the new one has its own wait.
+        started = self._plug_rule.trip_start
+        if started is None or started.isoformat() != finding.evidence.get("away_since"):
+            return "the trip it was found on has ended"
+        for action in executable_actions(finding):
+            for entity_id in action.entity_ids:
+                if self._plug_rule.is_left_on(entity_id):
+                    return f"{entity_id} was turned back on with Undo"
+        people = self._hass.states.async_all("person")
+        zones = zone_states(self._hass.states.async_all("zone"))
+        if not people:
+            return "no person to tell that everyone is away"
+        for person in people:
+            if person.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+                return f"the location of {person.entity_id} is not known"
+            if person_at_home(person, zones):
+                return f"{person.entity_id} is home"
+        return None
+
+    def _ended(self, finding: AnomalyFinding) -> bool:
+        """
+        Return True when *finding*, about to be acted on, is no longer true.
+
+        Its dispatch then stops with nothing run, sent or held: an alert
+        saying everyone is away as someone walks in would be wrong, and its
+        cooldown and pending prompt would keep the action from running once
+        the condition holds again (a tracker that lost a person for a
+        moment). The next run builds the finding again if it still applies.
+        A dry run does the same, so it says only what live would do.
+        """
+        reason = self._no_longer_due(finding)
+        if reason is not None:
+            LOGGER.info(
+                "Sentinel dropped finding %s before its action: %s.",
+                finding.anomaly_id,
+                reason,
+            )
+        return reason is not None
+
+    def _ended_in_the_call(
+        self, finding: AnomalyFinding, outcome: dict[str, Any]
+    ) -> bool:
+        """
+        Return True when no call was made because *finding* had just ended.
+
+        The condition is read once more inside each call (see
+        ``_auto_execute``). When that refused every one, the finding is
+        dropped like one that ended before its action (see ``_ended``).
+        """
+        return outcome["status"] == "stopped" and self._ended(finding)
+
+    def _dry_run_in_force(self) -> bool:
+        """
+        Return True while a dry run can report what Sentinel would have done.
+
+        Read at each run: a level lowered by service, one that ran out, or a
+        stop of automatic actions ends it with no reload, and a plug the dry
+        run held back is then a standing alert again.
+        """
+        return (
+            # Read as the dispatch reads it, so the two cannot disagree.
+            bool(
+                self._options.get(
+                    CONF_SENTINEL_AUTO_EXEC_CANARY_MODE,
+                    RECOMMENDED_SENTINEL_AUTO_EXEC_CANARY_MODE,
+                )
+            )
+            and self._entry_id is not None
+            and self.get_autonomy_level(self._entry_id) >= MIN_AUTO_EXECUTE_LEVEL
+            and not self.actions_stopped()
+        )
+
+    def _note_dry_run_sent(
+        self, finding: AnomalyFinding, *, would_execute: bool | None, sent: object
+    ) -> None:
+        """
+        Keep a plug the dry run reported from being reported again this trip.
+
+        Live execution would have turned it off, and its alert could not come
+        back. Only once the alert with the line went out: one the notifier
+        dropped is built again by a later run.
+        """
+        if (
+            would_execute
+            and sent is not False
+            and finding.type == PlugOnWhileAwayRule.rule_id
+        ):
+            self._plug_rule.note_dry_run(
+                [
+                    entity_id
+                    for action in executable_actions(finding)
+                    for entity_id in action.entity_ids
+                ],
+                finding.evidence.get("away_since"),
+            )
+
+    def _count_dry_run(
+        self, exec_result: Any, now: datetime, *, would_execute: bool | None
+    ) -> None:
+        """
+        Count an action a dry run would have run, once its line was shown.
+
+        So the dry run meets the hourly limit and the repeat window as live
+        execution would. Counted after the push, not where the action would
+        have run: a line that never reached anyone (level 0 set meanwhile,
+        the notifier dropping a repeat, a reload cancelling the run) must
+        not spend a slot or mark its re-alert a repeat (#1194). A run
+        dispatches its findings one at a time, so the next one is still
+        judged with this one counted. Also from a run that outlived stop():
+        its line was shown, and the engine that replaced this one shares the
+        counts, so it must see it.
+        """
+        if would_execute and exec_result.idempotency_key is not None:
+            self._execution_service.commit_auto_execute(
+                exec_result.idempotency_key, now
+            )
+
+    async def _send_notice(  # noqa: PLR0913
+        self,
+        finding: AnomalyFinding,
+        snapshot: FullStateSnapshot,
+        explanation: str | None,
+        exec_result: Any,
+        now: datetime,
+        *,
+        canary_would_execute: bool | None,
+        action_outcome: dict[str, Any] | None,
+    ) -> bool:
+        """
+        Send *finding*'s alert, and note what was shown.
+
+        A push the notifier dropped as a repeat showed nothing: no dry-run
+        count, and the plug stays due (#1194). A notify service that raised
+        (removed or renamed) after the full-text record was kept: the record
+        is what was shown, so it counts as sent before the error goes on;
+        with no record nothing was shown.
+        """
+        try:
+            sent = await self._notifier.async_notify(
+                finding,
+                snapshot,
+                explanation,
+                **self._notice_kwargs(
+                    finding,
+                    canary_would_execute=canary_would_execute,
+                    action_outcome=action_outcome,
+                ),
+            )
+        except Exception:
+            if self._notifier.last_record_kept:
+                self._note_shown(
+                    finding,
+                    exec_result,
+                    now,
+                    canary_would_execute=canary_would_execute,
+                    sent=True,
+                )
+            raise
+        self._note_shown(
+            finding,
+            exec_result,
+            now,
+            canary_would_execute=canary_would_execute,
+            sent=sent,
+        )
+        return sent
+
+    def _note_shown(
+        self,
+        finding: AnomalyFinding,
+        exec_result: Any,
+        now: datetime,
+        *,
+        canary_would_execute: bool | None,
+        sent: object,
+    ) -> None:
+        """Count the dry run and tell the plug rule, for an alert that was shown."""
+        if sent is not False:
+            self._count_dry_run(exec_result, now, would_execute=canary_would_execute)
+        self._note_dry_run_sent(finding, would_execute=canary_would_execute, sent=sent)
+        if sent is not False and finding.type == PlugOnWhileAwayRule.rule_id:
+            # Only an alert that went out: a plug switched on again since is a
+            # new event, one the notifier dropped is still owed (#789).
+            self._plug_rule.note_alerted(
+                finding.triggering_entities, finding.evidence.get("away_since")
+            )
+
+    async def _run_actions(
+        self,
+        finding: AnomalyFinding,
+        execution_id: str | None,
+        now: datetime,
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Run *finding*'s actions if they are still due, and count them."""
+        if (reason := self._no_longer_due(finding)) is not None:
+            LOGGER.info(
+                "Sentinel did not run the action of finding %s: %s.",
+                finding.anomaly_id,
+                reason,
+            )
+            return {
+                "status": "stopped",
+                "actions": [
+                    {
+                        "service": action.service,
+                        "entity_ids": list(action.entity_ids),
+                        "status": "stopped",
+                        "error": f"not called: {reason}",
+                    }
+                    for action in executable_actions(finding)
+                ],
+                "execution_id": execution_id,
+            }
+        outcome = await self._auto_execute(finding, execution_id)
+        # When the calls were over: an Undo leaves alone a device that
+        # changed again after this.
+        outcome["finished_at"] = dt_util.utcnow().isoformat()
+        if idempotency_key is not None and outcome_may_have_acted(outcome):
+            self._execution_service.commit_auto_execute(idempotency_key, now)
+        return outcome
+
+    async def _record_action(  # noqa: PLR0913
+        self,
+        snapshot: FullStateSnapshot,
+        audited: AnomalyFinding | CompoundFinding,
+        exec_result: Any,
+        action_outcome: dict[str, Any] | None,
+        autonomy: int,
+        trigger_source: str,
+        **notification: Any,
+    ) -> bool:
+        """
+        Write the record of an automatic action as soon as it was tried (#789).
+
+        Before the cooldown save, the explanation and the push: a stop, or
+        level 0 set meanwhile, then leaves the record of what was done. True
+        when it was written; the dispatch finishes it once the alert is out.
+
+        Kept in memory here and written with the next save (the store's close
+        writes it too): nothing waits between the action and the cooldown
+        being registered and saved, so a stop cannot land there and leave the
+        reloaded engine to act again (#988).
+        """
+        if (
+            action_outcome is None
+            or exec_result.execution_id is None
+            or action_outcome["status"] in NOT_TRIED_STATUSES
+        ):
+            return False
+        await _append_finding_audit(
+            self._audit_store,
+            snapshot,
+            audited,
+            None,
+            SUPPRESSION_REASON_ACTION_BEFORE_NOTICE,
+            data_quality=exec_result.data_quality,
+            action_policy_path=exec_result.action_policy_path,
+            execution_id=exec_result.execution_id,
+            action_outcome=action_outcome,
+            autonomy_level_at_decision=autonomy,
+            trigger_source=trigger_source,
+            defer_save=True,
+            **notification,
+        )
+        return True
+
+    async def _abandon_after_action(
+        self, execution_id: str | None, *, recorded: bool
+    ) -> bool:
+        """
+        Finish an action's record when level 0 overtook its alert (#789).
+
+        Only one whose calls were all refused before they were made: one
+        that made a call is announced instead. Returns True when the record
+        now says so, and no second one is due.
+        """
+        return recorded and await self._audit_store.async_complete_action_record(
+            execution_id or "", None, SUPPRESSION_REASON_AUTONOMY_PASSIVE
+        )
+
+    @staticmethod
+    def _announce_at_level_zero(
+        finding: AnomalyFinding, action_outcome: dict[str, Any] | None
+    ) -> bool:
+        """
+        Return True when an alert overtaken by level 0 still goes out (#789).
+
+        When Sentinel made a call of its action (one that failed or got no
+        answer may have acted too): the push is the record of what it did,
+        with the Undo to put it back, not a new alert. Level 0 stops the
+        actions after it, never the word about one that ran. A call refused
+        before it was made did nothing, so that alert stays silent.
+        """
+        if not any_call_made(action_outcome):
+            return False
+        LOGGER.info(
+            "Sentinel autonomy level 0 was set after the action of finding %s "
+            "ran; sending its alert to say so.",
+            finding.anomaly_id,
+        )
+        return True
 
     # ---------------------------------------------------------------------- #
     # Lifecycle
@@ -1353,9 +2138,27 @@ class SentinelEngine:
                 f" until {override[1].isoformat()}" if override else "",
             )
 
+        self._settle_stop_at_start()
+        if self.actions_stopped():
+            LOGGER.warning(
+                "Sentinel automatic actions are stopped for entry %s (since %s): "
+                "set autonomy level 2 or 3 with sentinel_set_autonomy_level to "
+                "resume them.",
+                self._entry_id,
+                self._suppression.state.actions_stopped.get("at"),
+            )
+        self._warn_idle_dry_run()
+
         # Subscribe to state-change events for relevant entity domains.
         unsub = self._hass.bus.async_listen(EVENT_STATE_CHANGED, self._on_state_changed)
         self._event_unsubscribers.append(unsub)
+        if self._plug_rule.plugs:
+            # By name: importing the automation and script components would
+            # make them dependencies of this integration.
+            for event_type in _AUTOMATED_EVENTS:
+                self._event_unsubscribers.append(
+                    self._hass.bus.async_listen(event_type, self._on_automated)
+                )
 
         self._task = self._hass.async_create_task(self._run_loop())
 
@@ -1416,6 +2219,7 @@ class SentinelEngine:
             for unsub in self._event_unsubscribers:
                 unsub()
             self._event_unsubscribers.clear()
+            self._cancel_plug_wake()
             # Once the wait is over, whether the run ended or was left behind:
             # a run that ended within it finished its writes; one left behind
             # must write and act no more (#988). Every save is refused, so
@@ -1468,8 +2272,24 @@ class SentinelEngine:
         sees the finding as new and runs the actions. Once one has run, the
         outcome is kept, so nothing is actuated twice.
         """
+
+        def refuses(effect: str) -> bool:
+            # Asked again right before each call is made: a person coming
+            # home in between is seen (#789).
+            if self._action_refused(effect):
+                return True
+            reason = self._no_longer_due(finding)
+            if reason is not None:
+                LOGGER.info(
+                    "Sentinel did not run a %s of finding %s: %s.",
+                    effect,
+                    finding.anomaly_id,
+                    reason,
+                )
+            return reason is not None
+
         outcome = await _auto_execute_finding(
-            self._hass, finding, execution_id, refuses=self._action_refused
+            self._hass, finding, execution_id, refuses=refuses
         )
         # Only a stop ends the run. A level lowered before the first call
         # also leaves every action "stopped": that finding is then sent and
@@ -1547,8 +2367,34 @@ class SentinelEngine:
             # Entity was removed — ignore.
             return
 
+        if (
+            self._plug_rule.plugs
+            and new_state.domain == "person"
+            and self._person_home_now(new_state)
+        ):
+            # Told now, not only at the next snapshot: someone who pops home
+            # and leaves again between two runs still ends the trip (#789).
+            # When this was reported, not when the state last changed: a
+            # person can come home with no change of state (#1140).
+            self._plug_rule.note_home(new_state.last_updated, entity_id)
+
+        if entity_id in self._plug_rule.plugs:
+            self._note_plug_switch(entity_id, event, new_state)
+
         if self._is_permit_join_turning_on(entity_id, new_state):
             anomaly_type: str | None = ZigbeePermitJoinOpenRule.rule_id
+        elif (
+            new_state.state == "on"
+            and entity_id in self._plug_rule.plugs
+            and getattr(event.data.get("old_state"), "state", None) != "on"
+        ):
+            # A listed plug turned on: if everyone is away, it is due now. Not
+            # an update of one already on: plugs that push their power as
+            # attributes every few seconds would keep Sentinel running. Nor
+            # one turned on with someone home: it cannot be reported (#789).
+            if not self._everyone_away_now():
+                return
+            anomaly_type = PlugOnWhileAwayRule.rule_id
         else:
             anomaly_type = _anomaly_type_for_state(entity_id, new_state)
         if anomaly_type is None:
@@ -1562,6 +2408,22 @@ class SentinelEngine:
         camera_id = new_state.attributes.get("camera_id")
         if isinstance(camera_id, str) and camera_id:
             exclusion_ids.append(camera_id)
+        if (
+            any(
+                self._entity_excluded_for_type(excl_id, anomaly_type)
+                for excl_id in exclusion_ids
+            )
+            and new_state.domain == "person"
+            and self._plug_rule.plugs
+            # Not a GPS update of someone who stays put: #481 keeps those quiet.
+            and self._person_moved(event.data.get("old_state"), new_state)
+            and not self._entity_excluded_for_type(
+                entity_id, PlugOnWhileAwayRule.rule_id
+            )
+        ):
+            # A person kept from waking the open-entry rule still starts or
+            # ends a plug trip, whose wait timer is set by a run (#789).
+            anomaly_type = PlugOnWhileAwayRule.rule_id
         if any(
             self._entity_excluded_for_type(excl_id, anomaly_type)
             for excl_id in exclusion_ids
@@ -1576,6 +2438,100 @@ class SentinelEngine:
             return
 
         self._trigger_scheduler.enqueue(TriggerRecord(anomaly_type=anomaly_type))
+
+    def _everyone_away_now(self) -> bool:
+        """Return True when there are people and none of them is home now."""
+        people = self._hass.states.async_all("person")
+        zones = zone_states(self._hass.states.async_all("zone"))
+        return bool(people) and not any(
+            person_at_home(person, zones) for person in people
+        )
+
+    def _person_moved(self, old: State | None, new: State) -> bool:
+        """Return True when a person's state, or whether they are home, changed."""
+        if old is None or old.state != new.state:
+            return True
+        zones = zone_states(self._hass.states.async_all("zone"))
+        return person_at_home(old, zones) != person_at_home(new, zones)
+
+    def _person_home_now(self, person: State) -> bool:
+        """Return True when *person* is home, a zone inside home included (#1140)."""
+        if person.state == STATE_HOME:
+            return True
+        return person_at_home(person, zone_states(self._hass.states.async_all("zone")))
+
+    @callback
+    def _on_automated(self, event: Event) -> None:
+        """Keep the context an automation or script runs under (#789)."""
+        now = dt_util.utcnow()
+        self._automated_contexts = {
+            context_id: at
+            for context_id, at in self._automated_contexts.items()
+            if now - at < _AUTOMATED_CONTEXT_TTL
+        }
+        if len(self._automated_contexts) < _AUTOMATED_CONTEXT_MAX:
+            self._automated_contexts[event.context.id] = now
+
+    def _note_plug_switch(
+        self, entity_id: str, event: Event[EventStateChangedData], new_state: State
+    ) -> None:
+        """
+        Tell the plug rule of a switch from off to on, or that one no longer stands.
+
+        Only a switch from off that no automation or script made is a new
+        event: back from unavailable is the same event, and a plug an
+        automation cycles (a heater on a schedule) is not reported each time.
+        Turned off, or on by an automation, the last switch no longer stands.
+        """
+        old = getattr(event.data.get("old_state"), "state", None)
+        context = new_state.context
+        automated = (
+            context.parent_id is not None or context.id in self._automated_contexts
+        )
+        if new_state.state == "on" and old == "off" and not automated:
+            self._plug_rule.note_switched_on(entity_id, new_state.last_changed)
+        elif new_state.state == "off" or (new_state.state == "on" and automated):
+            self._plug_rule.forget_switch(entity_id)
+
+    def _schedule_plug_wake(self) -> None:
+        """
+        Run once more when the plug rule's wait ends (#789).
+
+        A person leaving wakes the engine, but the wait running out does not,
+        so without this an alert (and later an action) comes up to one poll
+        interval late. One timer at a time, replaced when the trip changes and
+        cancelled between trips and on stop.
+        """
+        due = None if self._stopped else self._plug_rule.due_at()
+        seen = self._plug_rule.evaluated_at
+        if due is not None and seen is not None and due <= seen:
+            # Due when the snapshot was taken: this run has reported it. One
+            # that came due while the run built the snapshot is not reported
+            # yet, and a time already past fires at once.
+            due = None
+        if due == self._plug_wake_at:
+            return
+        self._cancel_plug_wake()
+        if due is None:
+            return
+
+        @callback
+        def _wake(_now: datetime) -> None:
+            self._plug_wake = None
+            self._plug_wake_at = None
+            if not self._stopped:
+                self._trigger_scheduler.enqueue(
+                    TriggerRecord(anomaly_type=PlugOnWhileAwayRule.rule_id)
+                )
+
+        self._plug_wake = async_track_point_in_utc_time(self._hass, _wake, due)
+        self._plug_wake_at = due
+
+    def _cancel_plug_wake(self) -> None:
+        if self._plug_wake is not None:
+            self._plug_wake()
+        self._plug_wake = None
+        self._plug_wake_at = None
 
     def _is_permit_join_turning_on(self, entity_id: str, new_state: State) -> bool:
         """
@@ -1705,6 +2661,11 @@ class SentinelEngine:
         try:
             await self._run_once(trigger_source)
         finally:
+            if not cancel_requested():
+                # Before the run-complete signal, so the health sensor shows
+                # it (#1188). A stopped run leaves no record: a cancel a
+                # library turned into an error is no failure of the model.
+                self._end_triage_run()
             _end = dt_util.utcnow()
             self.run_stats["last_run_end"] = _end.isoformat()
             self.run_stats["run_duration_ms"] = int(
@@ -2201,12 +3162,7 @@ class SentinelEngine:
             )
         )
         explain_enabled = bool(self._options.get(CONF_EXPLAIN_ENABLED, False))
-        pending_prompt_ttl = timedelta(
-            minutes=_coerce_int(
-                self._options.get(CONF_SENTINEL_PENDING_PROMPT_TTL_MINUTES),
-                default=RECOMMENDED_SENTINEL_PENDING_PROMPT_TTL_MINUTES,
-            )
-        )
+        pending_prompt_ttl = pending_prompt_ttl_from(self._options)
 
         purged = purge_expired_prompts(
             self._suppression.state,
@@ -2227,6 +3183,7 @@ class SentinelEngine:
 
         await self._attach_counter_baselines(snapshot, record=True)
         evaluation = self._evaluate_gated_rules(snapshot, self._rules)
+        self._schedule_plug_wake()
         all_findings: list[AnomalyFinding] = evaluation.findings
         capabilities = evaluation.capabilities
         inactive_rules = evaluation.inactive_rules
@@ -2283,6 +3240,17 @@ class SentinelEngine:
                         dynamic_findings, now, sustained_minutes
                     )
                 all_findings.extend(dynamic_findings)
+
+        if self._entry_id is not None and self._options.get(
+            CONF_SENTINEL_ENABLED, RECOMMENDED_SENTINEL_ENABLED
+        ):
+            # After the evaluation: the record then holds this run's result,
+            # and is empty when no dynamic rule is left (#960). Not with
+            # Sentinel off: approving a proposal still runs once, and no
+            # later run would clear what that one raised.
+            async_sync_rule_cannot_fire_issue(
+                self._hass, self._entry_id, self._rule_sensor_logs.unresolved
+            )
 
         self.run_stats["inactive_rules"] = inactive_rules
         self.run_stats["failed_rules"] = evaluation.failed_rules
@@ -2763,6 +3731,12 @@ class SentinelEngine:
             and window > timedelta(0)
         ):
             self._triage_suppressed[triage_memo_key(finding, snapshot)] = now + window
+        if finding.type == PlugOnWhileAwayRule.rule_id:
+            # The model judged the plugs as they are: a switch it saw is not a
+            # new event at every later run (#789).
+            self._plug_rule.note_alerted(
+                finding.triggering_entities, finding.evidence.get("away_since")
+            )
 
     async def _triage_finding(  # noqa: PLR0913
         self,
@@ -2774,9 +3748,18 @@ class SentinelEngine:
         *,
         autonomy: int,
         trigger_source: str,
+        exec_result: Any = None,
     ) -> TriageDecision | None:
-        """Return triage's decision on a finding, or None when it stopped it."""
-        if self._triage_still_suppressed(finding, snapshot, now):
+        """
+        Return triage's decision on a finding, or None when it stopped it.
+
+        *exec_result* is the action gate's answer for the finding, kept on
+        the record of one triage stops: why its action was held back is
+        known by then, and would be lost with the alert.
+        """
+        if not battery_at_floor(finding) and self._triage_still_suppressed(
+            finding, snapshot, now
+        ):
             # Audited when the model answered; every repeat of a standing
             # condition would crowd out the audit trail.
             self._last_dispatch_reason = SUPPRESSION_REASON_TRIAGE_SUPPRESSED
@@ -2795,12 +3778,16 @@ class SentinelEngine:
             triage_confidence=result.triage_confidence,
             autonomy_level_at_decision=autonomy,
             trigger_source=trigger_source,
+            action_policy_path=getattr(exec_result, "action_policy_path", None),
+            action_block_reason=(
+                _block_reason(finding, exec_result) if exec_result else None
+            ),
         )
         self._remember_triage_suppression(finding, snapshot, now, window)
         self._last_dispatch_reason = SUPPRESSION_REASON_TRIAGE_SUPPRESSED
         return None
 
-    async def _dispatch_item(  # noqa: PLR0913
+    async def _dispatch_item(  # noqa: PLR0911, PLR0913
         self,
         item: AnomalyFinding | CompoundFinding,
         snapshot: FullStateSnapshot,
@@ -2898,8 +3885,8 @@ class SentinelEngine:
         )
 
         # Execution policy, decided before any model is asked. The evaluator
-        # changes no state; live execution is committed only after the HA
-        # service call was made.
+        # changes no state; an action is counted only once it ran, or where
+        # a dry run would have run it.
         canary_mode = bool(
             self._options.get(
                 CONF_SENTINEL_AUTO_EXEC_CANARY_MODE,
@@ -2935,6 +3922,7 @@ class SentinelEngine:
                 else cooldown_type,
                 autonomy=effective_autonomy,
                 trigger_source=trigger_source,
+                exec_result=exec_result,
             )
             if triage_result is None:
                 return False
@@ -2944,19 +3932,49 @@ class SentinelEngine:
             triage_result.triage_confidence if triage_result else None
         )
 
-        # Canary: record would_auto_execute without acting.
+        # Dry run or live: a finding that is no longer true is dropped.
+        if will_act and self._ended(finding):
+            return await self._passive_dispatch(
+                [],
+                finding,
+                snapshot,
+                now,
+                cooldown_type,
+                trigger_source,
+                reason=SUPPRESSION_REASON_NO_LONGER_DUE,
+            )
+
+        # Canary: record would_auto_execute without acting; counted once the
+        # alert is out (see _count_dry_run).
         canary_would_execute: bool | None = will_act if canary_mode else None
 
         # Live auto-execute: call HA services when policy approves and canary is off.
         action_outcome: dict[str, Any] | None = None
         if will_act and not canary_mode:
-            action_outcome = await self._auto_execute(finding, exec_result.execution_id)
-            if exec_result.execution_id is not None and outcome_may_have_acted(
-                action_outcome
-            ):
-                self._execution_service.commit_auto_execute(
-                    exec_result.execution_id, now
+            action_outcome = await self._run_actions(
+                finding,
+                exec_result.execution_id,
+                now,
+                idempotency_key=exec_result.idempotency_key,
+            )
+            if self._ended_in_the_call(finding, action_outcome):
+                return await self._passive_dispatch(
+                    [],
+                    finding,
+                    snapshot,
+                    now,
+                    cooldown_type,
+                    trigger_source,
+                    reason=SUPPRESSION_REASON_NO_LONGER_DUE,
                 )
+        recorded = await self._record_action(
+            snapshot,
+            finding,
+            exec_result,
+            action_outcome,
+            effective_autonomy,
+            trigger_source,
+        )
 
         # Always register the finding for cooldown tracking, regardless of policy.
         # The stamps it replaces are kept, to undo it if level 0 is set before
@@ -2973,7 +3991,11 @@ class SentinelEngine:
                 explainer, finding, triage_reason_code_value
             )
 
-        if self._is_passive():
+        # Before the last look at the level: it can wait a few seconds.
+        await self._confirm(action_outcome)
+        if self._is_passive() and not self._announce_at_level_zero(
+            finding, action_outcome
+        ):
             # Set to 0 while triage or the explanation ran: not sent (#783).
             return await self._abandon_for_silence(
                 [(finding, stamps)],
@@ -2983,13 +4005,26 @@ class SentinelEngine:
                 now,
                 cooldown_type,
                 trigger_source,
+                audit=not await self._abandon_after_action(
+                    exec_result.execution_id, recorded=recorded
+                ),
             )
-        sent = self._last_dispatch_sent = await self._notifier.async_notify(
+        sent = self._last_dispatch_sent = await self._send_notice(
             finding,
             snapshot,
             explanation,
-            **self._canary_kwargs(finding, canary_would_execute=canary_would_execute),
+            exec_result,
+            now,
+            canary_would_execute=canary_would_execute,
+            action_outcome=action_outcome,
         )
+        if recorded and await self._audit_store.async_complete_action_record(
+            exec_result.execution_id or "",
+            explanation,
+            _delivered_reason(reason, sent=sent),
+            action_outcome=action_outcome,
+        ):
+            return True
         await _append_finding_audit(
             self._audit_store,
             snapshot,
@@ -3001,6 +4036,7 @@ class SentinelEngine:
             triage_confidence=triage_confidence_value,
             data_quality=exec_result.data_quality,
             action_policy_path=exec_result.action_policy_path,
+            action_block_reason=_block_reason(finding, exec_result),
             execution_id=exec_result.execution_id,
             canary_would_execute=canary_would_execute,
             action_outcome=action_outcome,
@@ -3009,7 +4045,7 @@ class SentinelEngine:
         )
         return True
 
-    async def _dispatch_compound(  # noqa: PLR0913
+    async def _dispatch_compound(  # noqa: PLR0912, PLR0913, PLR0915
         self,
         compound: CompoundFinding,
         snapshot: FullStateSnapshot,
@@ -3044,6 +4080,14 @@ class SentinelEngine:
         one window's rules first alerted at different times, and would
         otherwise each come due, and push, on its own.
         """
+        if any(constituent.actions for constituent in compound.constituent_findings):
+            # The correlator keeps these out of groups (#789): only the shown
+            # part's action can run here, and another's would be lost.
+            LOGGER.warning(
+                "Sentinel grouped alert %s has a part with an action; "
+                "only the shown part's action can run.",
+                compound.compound_id,
+            )
         suppress_kwargs = _build_suppress_kwargs(self._options, snapshot)
         effective_autonomy = (
             0
@@ -3098,11 +4142,48 @@ class SentinelEngine:
                 RECOMMENDED_SENTINEL_AUTO_EXEC_CANARY_MODE,
             )
         )
-        # The evaluator changes no state; live execution is committed only
-        # after the HA service call was made.
+        # The evaluator changes no state; an action is counted only once it
+        # ran, or where a dry run would have run it.
         exec_result = self._execution_service.evaluate_canary(
             best, snapshot, effective_autonomy, now
         )
+
+        would_act = exec_result.action_policy_path == ACTION_POLICY_AUTO_EXECUTE
+        if would_act and self._ended(best):
+            return await self._passive_dispatch(
+                [],
+                compound,
+                snapshot,
+                now,
+                cooldown_type,
+                trigger_source,
+                reason=SUPPRESSION_REASON_NO_LONGER_DUE,
+                constituent_reasons=reasons,
+            )
+
+        # Before the cooldown and prompt are registered and saved, as for a
+        # single finding: a stop that refused every action ends the run here,
+        # so the reloaded engine runs them (#988), and a finding that ended
+        # as its call was made is dropped with nothing held.
+        action_outcome: dict[str, Any] | None = None
+        if would_act and not canary_mode:
+            action_outcome = await self._run_actions(
+                best,
+                exec_result.execution_id,
+                now,
+                idempotency_key=exec_result.idempotency_key,
+            )
+            if self._ended_in_the_call(best, action_outcome):
+                return await self._passive_dispatch(
+                    [],
+                    compound,
+                    snapshot,
+                    now,
+                    cooldown_type,
+                    trigger_source,
+                    reason=SUPPRESSION_REASON_NO_LONGER_DUE,
+                    constituent_reasons=reasons,
+                )
 
         # Always register cooldown for passing constituents, keeping the stamps
         # replaced, as for a single finding.
@@ -3112,22 +4193,16 @@ class SentinelEngine:
         ]
         for constituent, _reason in passing:
             register_finding(self._suppression.state, constituent, now)
-
-        # Before the cooldown and prompt are saved, as for a single finding:
-        # a stop that refused every action ends the run here, so the reloaded
-        # engine runs them (#988).
-        action_outcome: dict[str, Any] | None = None
-        if (
-            exec_result.action_policy_path == ACTION_POLICY_AUTO_EXECUTE
-            and not canary_mode
-        ):
-            action_outcome = await self._auto_execute(best, exec_result.execution_id)
-            if exec_result.execution_id is not None and outcome_may_have_acted(
-                action_outcome
-            ):
-                self._execution_service.commit_auto_execute(
-                    exec_result.execution_id, now
-                )
+        recorded = await self._record_action(
+            snapshot,
+            compound,
+            exec_result,
+            action_outcome,
+            effective_autonomy,
+            trigger_source,
+            shown_anomaly_id=best.anomaly_id,
+            constituent_reasons=reasons,
+        )
 
         register_prompt(self._suppression.state, best, now)
         await self._suppression.async_save()
@@ -3141,6 +4216,8 @@ class SentinelEngine:
         explanation = None
         if (explainer := self._explainer_for(explain_enabled, best)) is not None:
             explanation = await self._async_explanation(explainer, best, None)
+        # With the other waits, before what the push names is worked out.
+        await self._confirm(action_outcome)
 
         # A partner the policy would auto-execute is never named: holding it
         # would delay its action by the prompt TTL.  It is shown on its own.
@@ -3170,6 +4247,9 @@ class SentinelEngine:
                     **suppress_kwargs,
                 ).reason_code
                 != SUPPRESSION_REASON_PENDING_PROMPT
+                # A False Alarm hold is not a reminder clock: the user said
+                # they have seen it, so it waits out the hold (#1084).
+                or prompt_is_dismissal(self._suppression.state, constituent.anomaly_id)
             ):
                 return False
             # The pending prompt is checked first: set it aside to see whether
@@ -3213,6 +4293,9 @@ class SentinelEngine:
         )
         if self._is_passive():
             # Set to 0 while triage or the explanation ran: not sent (#783).
+            # Unlike a single finding's, never announced: a finding with an
+            # action is kept out of every group (correlator._kept_apart), so
+            # no call of a group's was made.
             return await self._abandon_for_silence(
                 held,
                 best.anomaly_id,
@@ -3222,21 +4305,53 @@ class SentinelEngine:
                 cooldown_type,
                 trigger_source,
                 constituent_reasons=reasons,
+                audit=not await self._abandon_after_action(
+                    exec_result.execution_id, recorded=recorded
+                ),
             )
-        sent = await self._notifier.async_notify(
-            best,
-            snapshot,
-            explanation,
-            also_line=also_line,
-            **self._canary_kwargs(best, canary_would_execute=canary_would_execute),
-        )
+        try:
+            sent = await self._notifier.async_notify(
+                best,
+                snapshot,
+                explanation,
+                also_line=also_line,
+                **self._notice_kwargs(
+                    best,
+                    canary_would_execute=canary_would_execute,
+                    action_outcome=action_outcome,
+                ),
+            )
+        except Exception:
+            # Shown in the full-text record although the push failed, as for
+            # a single finding (see _send_notice).
+            if self._notifier.last_record_kept:
+                self._count_dry_run(
+                    exec_result, now, would_execute=canary_would_execute
+                )
+            raise
+        # Counted once shown, as for a single finding (#1194).
+        if sent is not False:
+            self._count_dry_run(exec_result, now, would_execute=canary_would_execute)
         # A push the notifier dropped as a repeat named nothing, so its named
         # partners stay due.
         named = [] if sent is False else named
         if named:
             for constituent in named:
-                register_prompt(self._suppression.state, constituent, now)
+                # A False Alarm pressed on it while the push went out keeps
+                # the hold the press started (#1084).
+                if not prompt_is_dismissal(
+                    self._suppression.state, constituent.anomaly_id
+                ):
+                    register_prompt(self._suppression.state, constituent, now)
             await self._suppression.async_save()
+        if recorded and await self._audit_store.async_complete_action_record(
+            exec_result.execution_id or "",
+            explanation,
+            _delivered_reason(SUPPRESSION_REASON_NOT_SUPPRESSED, sent=sent),
+            named_anomaly_ids=[constituent.anomaly_id for constituent in named],
+            action_outcome=action_outcome,
+        ):
+            return True
         await _append_finding_audit(
             self._audit_store,
             snapshot,
@@ -3251,6 +4366,7 @@ class SentinelEngine:
             triage_confidence=None,
             data_quality=exec_result.data_quality,
             action_policy_path=exec_result.action_policy_path,
+            action_block_reason=_block_reason(best, exec_result),
             execution_id=exec_result.execution_id,
             canary_would_execute=canary_would_execute,
             action_outcome=action_outcome,
@@ -3270,6 +4386,9 @@ _ACTION_CALL_TIMEOUT_S = 10.0
 # How long a call the engine's stop cancelled is given to end. Shorter than
 # the stop's own wait (CANCEL_WAIT_S), whose repeat cancel would cut it off.
 _ACTION_CANCEL_GRACE_S = 1.0
+# How long a target that does not yet show an action's change is given before
+# the alert says so. Waited after the cooldown is saved, never before it.
+_ACTION_CONFIRM_WAIT_S = 3.0
 # Every automatic call still running, with its service and targets: held
 # from the moment it is made, so its result is always collected, a second
 # call on a device is refused while the first runs, and a stop ends them.
@@ -3281,6 +4400,43 @@ _NOT_RUN = object()
 _STOPPED_MID_CALL = (
     "Sentinel stopped while the call ran; the device may still have acted"
 )
+
+
+def _text_items(value: object) -> list[str]:
+    """Return the text items of a stored list; anything else is no list."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [item for item in cast("list[object]", value) if isinstance(item, str)]
+
+
+def _no_longer_due_code(reason: str) -> str:
+    """
+    Return which kind of ``_no_longer_due`` reason *reason* is (#789).
+
+    ``someone_home``, ``trip_ended``, ``presence_unknown`` or ``left_on``:
+    the answer to a tap says which, since only the first two mean the plugs
+    can stay as they are.
+    """
+    if reason.endswith(" is home"):
+        return "someone_home"
+    if reason.startswith("the trip"):
+        return "trip_ended"
+    if reason.endswith("with Undo"):
+        return "left_on"
+    return "presence_unknown"
+
+
+def _away_minutes(finding: AnomalyFinding) -> int | None:
+    """
+    Return how long everyone had been away for *finding*, in minutes, or None.
+
+    Only a rule about an empty home says it (``away_min``): the action
+    line then says why now (#789).
+    """
+    away = finding.evidence.get("away_min")
+    if isinstance(away, bool) or not isinstance(away, int) or away < 0:
+        return None
+    return away
 
 
 def outcome_may_have_acted(outcome: Mapping[str, Any]) -> bool:
@@ -3363,7 +4519,10 @@ def _not_callable_now(hass: Any, action: FindingAction) -> str | None:
 
 
 async def _call_action(
-    hass: Any, action: FindingAction, refuses: Callable[[str], bool] | None
+    hass: Any,
+    action: FindingAction,
+    refuses: Callable[[str], bool] | None,
+    context: Context | None = None,
 ) -> tuple[str, str | None]:
     """
     Call *action*; return its status (ok, error, timeout, stopped) and error.
@@ -3388,7 +4547,11 @@ async def _call_action(
         if refuses is not None and refuses("auto-execute action"):
             return _NOT_RUN
         return await hass.services.async_call(
-            domain, service, {"entity_id": targets}, blocking=True
+            domain,
+            service,
+            {"entity_id": targets},
+            blocking=True,
+            **({"context": context} if context is not None else {}),
         )
 
     task = asyncio.ensure_future(_run())
@@ -3438,6 +4601,7 @@ async def _auto_execute_finding(
     execution_id: str | None,
     *,
     refuses: Callable[[str], bool] | None = None,
+    context: Context | None = None,
 ) -> dict[str, Any]:
     """
     Run *finding*'s actions by calling HA services.
@@ -3452,6 +4616,9 @@ async def _auto_execute_finding(
     *refuses*, when given, is asked before each call; an action it refuses is
     recorded as ``"stopped"`` and not run: the engine is stopping (#988), or
     Sentinel may no longer act because its level was lowered (#789).
+
+    *context*, when given, is the calls' context: an Execute tap passes the
+    user who tapped, so the logbook names them.
 
     Returns an ``action_outcome`` dict with:
     - ``status``: ``"success"`` | ``"partial"`` (some ran, the rest failed,
@@ -3510,7 +4677,7 @@ async def _auto_execute_finding(
                 reason,
             )
             continue
-        status, error = await _call_action(hass, action, refuses)
+        status, error = await _call_action(hass, action, refuses, context)
         results.append(_result(action, status, error))
         # After every call, whatever it returned: a stop that landed during
         # it, even one the service turned into a result, ends the rest (#988).
@@ -3649,6 +4816,16 @@ def _parse_rule_entity_exclusions(value: object | None) -> dict[str, _ExclusionS
     return exclusions
 
 
+def pending_prompt_ttl_from(options: Mapping[str, Any]) -> timedelta:
+    """Return the configured pending-prompt TTL (minutes option)."""
+    return timedelta(
+        minutes=_coerce_int(
+            options.get(CONF_SENTINEL_PENDING_PROMPT_TTL_MINUTES),
+            default=RECOMMENDED_SENTINEL_PENDING_PROMPT_TTL_MINUTES,
+        )
+    )
+
+
 def _coerce_int(value: object | None, default: int) -> int:
     """Coerce option values to int with a deterministic fallback."""
     if isinstance(value, bool):
@@ -3727,12 +4904,7 @@ def _build_suppress_kwargs(
     )
 
     return {
-        "pending_prompt_ttl": timedelta(
-            minutes=_coerce_int(
-                options.get(CONF_SENTINEL_PENDING_PROMPT_TTL_MINUTES),
-                default=RECOMMENDED_SENTINEL_PENDING_PROMPT_TTL_MINUTES,
-            )
-        ),
+        "pending_prompt_ttl": pending_prompt_ttl_from(options),
         "snapshot_timezone": timezone,
         "quiet_hours_start": quiet_start,
         "quiet_hours_end": quiet_end,
@@ -3753,6 +4925,17 @@ def _delivered_reason(reason_code: str, *, sent: bool | None) -> str:
     return SUPPRESSION_REASON_NOTIFIER_DUPLICATE if sent is False else reason_code
 
 
+def _block_reason(finding: AnomalyFinding, exec_result: Any) -> str | None:
+    """
+    Return why the gate held *finding*'s action back, for the audit record.
+
+    None for a finding with no action to hold back: the gate checks the
+    level and the on/off setting first, so its reason for such a finding
+    would name a setting that has nothing to do with it.
+    """
+    return exec_result.block_reason if executable_actions(finding) else None
+
+
 async def _append_finding_audit(  # noqa: PLR0913
     audit_store: AuditStore,
     snapshot: FullStateSnapshot,
@@ -3765,6 +4948,7 @@ async def _append_finding_audit(  # noqa: PLR0913
     triage_confidence: float | None = None,
     data_quality: str | None = None,
     action_policy_path: str | None = None,
+    action_block_reason: str | None = None,
     execution_id: str | None = None,
     canary_would_execute: bool | None = None,
     action_outcome: dict | None = None,
@@ -3773,6 +4957,7 @@ async def _append_finding_audit(  # noqa: PLR0913
     shown_anomaly_id: str | None = None,
     named_anomaly_ids: list[str] | None = None,
     constituent_reasons: dict[str, str] | None = None,
+    defer_save: bool = False,
 ) -> None:
     """Append a finding to audit with suppression reason and execution metadata."""
     await audit_store.async_append_finding(
@@ -3785,6 +4970,7 @@ async def _append_finding_audit(  # noqa: PLR0913
         triage_confidence=triage_confidence,
         data_quality={"quality": data_quality} if data_quality else None,
         action_policy_path=action_policy_path,
+        action_block_reason=action_block_reason,
         execution_id=execution_id,
         canary_would_execute=canary_would_execute,
         action_outcome=action_outcome,
@@ -3797,4 +4983,14 @@ async def _append_finding_audit(  # noqa: PLR0913
         shown_anomaly_id=shown_anomaly_id,
         named_anomaly_ids=named_anomaly_ids,
         constituent_reasons=constituent_reasons,
+        defer_save=defer_save,
     )
+
+
+# Events of an automation or script starting: the context they carry is the
+# one their service calls run under (#789).
+_AUTOMATED_EVENTS = ("automation_triggered", "script_started")
+# How long such a context is kept, and how many at most: a plug reports its
+# new state within seconds of the call.
+_AUTOMATED_CONTEXT_TTL = timedelta(minutes=10)
+_AUTOMATED_CONTEXT_MAX = 500

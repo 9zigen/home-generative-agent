@@ -22,23 +22,23 @@ The agent is built on [LangGraph](https://www.langchain.com/langgraph) and uses 
 
 | Category | Provider | Default model | Purpose |
 |---|---|---|---|
-| Chat | OpenAI | gpt-5 | High-level reasoning and planning |
-| Chat | Ollama | gpt-oss | High-level reasoning and planning |
+| Chat | OpenAI | gpt-6.1-terra | High-level reasoning and planning |
+| Chat | Ollama | qwen3.8 | High-level reasoning and planning |
 | Chat | Gemini | gemini-3.5-flash-lite | High-level reasoning and planning |
 | Chat | Anthropic | claude-sonnet-4-6 | High-level reasoning and planning |
 | Chat | OpenAI Compatible | gpt-4o | High-level reasoning and planning |
-| VLM | Ollama | qwen3-vl:8b | Image scene analysis |
-| VLM | OpenAI | gpt-5-nano | Image scene analysis |
+| VLM | Ollama | qwen3.5:9b | Image scene analysis |
+| VLM | OpenAI | gpt-6-luna | Image scene analysis |
 | VLM | Gemini | gemini-3.5-flash-lite | Image scene analysis |
 | VLM | Anthropic | claude-sonnet-4-6 | Image scene analysis |
 | VLM | OpenAI Compatible | gpt-4o | Image scene analysis |
-| Summarization | Ollama | qwen3:8b | Primary model context summarization |
-| Summarization | OpenAI | gpt-5-nano | Primary model context summarization |
+| Summarization | Ollama | qwen3.5:9b | Primary model context summarization |
+| Summarization | OpenAI | gpt-6-luna | Primary model context summarization |
 | Summarization | Gemini | gemini-3.5-flash-lite | Primary model context summarization |
 | Summarization | Anthropic | claude-haiku-4-5-20251001 | Primary model context summarization |
 | Summarization | OpenAI Compatible | gpt-4o | Primary model context summarization |
-| Sentinel | Ollama | qwen3:4b | Sentinel triage, discovery and explanations (optional; the chat model when off) |
-| Sentinel | OpenAI | gpt-5-nano | Sentinel triage, discovery and explanations |
+| Sentinel | Ollama | qwen3.5:9b | Sentinel triage, discovery and explanations (optional; the chat model when off) |
+| Sentinel | OpenAI | gpt-6-luna | Sentinel triage, discovery and explanations |
 | Sentinel | Gemini | gemini-3.5-flash-lite | Sentinel triage, discovery and explanations |
 | Sentinel | Anthropic | claude-haiku-4-5-20251001 | Sentinel triage, discovery and explanations |
 | Sentinel | OpenAI Compatible | gpt-4o | Sentinel triage, discovery and explanations |
@@ -136,6 +136,7 @@ The agent has access to HA LLM API tools and the following custom LangChain tool
 | `write_yaml_file` | Write YAML to `/config/www/` and return a `/local/...` URL |
 | `confirm_sensitive_action` | Confirm and execute a pending critical action with a PIN |
 | `alarm_control` | Arm or disarm an alarm control panel with the alarm code |
+| `get_camera_history` | Read what the cameras saw over a period: the video analyzer's stored captions (kept 30 days), for one camera or all, the last 24 hours when no period is given. A camera with more captions than fit (40 when one camera is asked for, 15 each when all are, at most 120 in all) is thinned evenly across the period, so a week is covered end to end, and the result gives the full count. Each caption is shown at its first frame's capture time. Captions that sent no notification (usually repeats) and ones with an unknown face are marked. Reads Postgres directly with a 20 s statement timeout; one camera is matched on its whole namespace, so `side` never reads `side_gate` ([#1253](https://github.com/goruck/home-generative-agent/issues/1253)) |
 | `get_entity_history` | Query HA database for entity history. Resolves only entities exposed to Assist; a hidden entity answers like a nonexistent one, so its existence is not confirmed |
 | `resolve_entity_ids` | Resolve entity IDs from friendly names, areas, labels, and domains |
 | ~~`get_current_device_state`~~ | ~~Get the current state of one or more HA devices~~ (deprecated; replaced by native HA GetLiveContext tool) |

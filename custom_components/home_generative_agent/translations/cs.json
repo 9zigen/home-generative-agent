@@ -137,7 +137,7 @@
         },
         "model": {
           "title": "Model a pokročilé možnosti",
-          "description": "Vyberte model a volitelná pokročilá nastavení.",
+          "description": "Vyberte model a volitelná pokročilá nastavení.\n\nPouze poskytovatelé OpenAI: OpenAI vypíná 2027-02-26 své přepisovací modely gpt-4o-mini-transcribe, gpt-4o-transcribe a whisper-1. Poskytovatel, který má některý z nich stále uložený, přejde den předem na gpt-transcribe. Překlad do angličtiny končí spolu s whisper-1. Místního poskytovatele se to týká jen tehdy, je-li adresa jeho serveru api.openai.com.",
           "data": {
             "model_name": "Model",
             "language": "Jazyk (volitelné)",
@@ -149,7 +149,10 @@
             "extra_body": "Další tělo požadavku (JSON, volitelné)"
           },
           "data_description": {
+            "language": "Jazyk řeči jako dvoupísmenný kód, například cs nebo en. Kód en-US se OpenAI posílá jako en, protože oblast odmítá. Necháte-li pole prázdné, model jazyk rozpozná sám.",
             "prompt": "Nápověda ke slovní zásobě posílaná se zvukem, například jména, která model přepisuje špatně. Zda má nějaký účinek, záleží na serveru. OpenAI ji používá. Některé servery kompatibilní s OpenAI ji přijmou a ignorují (například OpenRouter) a formát požadavku JSON, nabízený u serverů kompatibilních s OpenAI, ji neodesílá. Když je ignorována, žádná chyba se nezobrazí.",
+            "translate": "U OpenAI umí překládat jen whisper-1, a to do 2027-02-26; ostatní modely OpenAI místo toho řeč přepíší v původním jazyce. Místní servery whisper překládají s libovolným modelem whisper.",
+            "response_format": "Téměř vždy vyhovuje text. U OpenAI má formáty verbose_json, srt a vtt jen whisper-1; ostatním modelům OpenAI se místo nich posílá text.",
             "request_format": "Jak se odesílá zvuk. Nahrání multipart je vlastní formát OpenAI a funguje všude. JSON se zvukem v base64 je nativní formát přepisu služby OpenRouter - zvolte jej jen tehdy, pokud jej váš server dokumentuje. Nemá koncový bod pro překlad a ignoruje pole Prompt výše.",
             "extra_body": "Objekt JSON vložený do těla požadavku pro pole, která HGA nenabízí. U služby OpenRouter sem patří volby poskytovatele, například upřednostnění klíčových slov, a ty vyžadují formát požadavku JSON. Ukázku najdete v části STT v dokumentaci. Pokud si nejste jisti, nechte prázdné."
           }
@@ -198,7 +201,7 @@
         },
         "model": {
           "title": "Model, hlas a pokročilé možnosti",
-          "description": "Vyberte model a hlas a volitelná pokročilá nastavení.",
+          "description": "Vyberte model a hlas a volitelná pokročilá nastavení.\n\nPouze pro poskytovatele OpenAI: OpenAI 6. 1. 2027 vypíná své řečové modely gpt-4o-mini-tts, tts-1 a tts-1-hd. Poskytovatel, který má některý z nich uložený, od toho data mluví modelem gpt-realtime-2.1-mini. Poskytovatelů typu Local se to netýká.",
           "data": {
             "model_name": "Model",
             "voice": "Hlas",
@@ -206,9 +209,9 @@
             "instructions": "Pokyny pro hlas (volitelné)"
           },
           "data_description": {
-            "voice": "OpenAI: alloy, ash, ballad, cedar, coral, echo, fable, marin, nova, onyx, sage, shimmer nebo verse. Lokální: identifikátor hlasu, který poskytuje model serveru, např. af_heart pro Kokoro.",
-            "speed": "Násobek rychlosti přehrávání, 0,25 až 4,0. 1,0 je normální rychlost.",
-            "instructions": "Jak má hlas znít, např. tón nebo tempo. Používají pouze modely OpenAI gpt-4o-mini-tts; jinde se ignoruje."
+            "voice": "OpenAI gpt-realtime-2.1-mini: alloy, ash, ballad, cedar, coral, echo, marin, sage, shimmer nebo verse (nejlépe zní marin a cedar; fable, nova a onyx se mluví hlasem marin). Starší modely OpenAI mají navíc fable, nova a onyx. Lokální: identifikátor hlasu, který poskytuje model serveru, např. af_heart pro Kokoro.",
+            "speed": "Násobek rychlosti přehrávání, 0,25 až 4,0. 1,0 je normální rychlost. gpt-realtime-2.1-mini mluví nejvýše rychlostí 1,5.",
+            "instructions": "Jak má hlas znít, např. tón nebo tempo. Používají pouze modely OpenAI gpt-realtime-2.1-mini a gpt-4o-mini-tts; jinde se ignoruje."
           }
         }
       },
@@ -255,6 +258,9 @@
             "sentinel_persistent_record": "Uchovat plný text každého odeslaného upozornění v oznámeních Home Assistant",
             "critical_action_pin": "PIN pro zvýšení úrovně (volitelné, 4-10 číslic)",
             "notify_service": "Oznamovací služba (volitelné)"
+          },
+          "data_description": {
+            "critical_action_pin": "Vyžaduje se, když akce „Set sentinel autonomy level“ zvyšuje úroveň. Změna úrovně autonomie v rozšířeném nastavení se na něj neptá."
           }
         },
         "settings": {
@@ -282,6 +288,8 @@
             "sentinel_baseline_sustained_minutes": "Filtr cyklické zátěže: minuty nad prahem před upozorněním (0 = vypnuto)",
             "sentinel_appliance_power_threshold_w": "Pravidlo výkonu spotřebiče: práh výkonu (W)",
             "sentinel_appliance_duration_min": "Pravidlo výkonu spotřebiče: doba trvání před upozorněním (minuty)",
+            "sentinel_away_plugs": "Zásuvky hlídané, když jsou všichni pryč",
+            "sentinel_away_plug_delay_min": "Pravidlo zásuvek: po kolika minutách nepřítomnosti upozornit",
             "sentinel_network_enabled": "Povolit audit zabezpečení sítě a Home Assistantu",
             "sentinel_network_offline_device_min": "Práh nedostupnosti bezpečnostního zařízení (minuty)",
             "sentinel_network_unknown_device_grace_min": "Ochranná lhůta nového zařízení v síti (minuty)",
@@ -293,6 +301,9 @@
             "sentinel_require_pin_for_level_increase": "Vyžadovat PIN pro zvýšení úrovně autonomie",
             "sentinel_autonomy_level": "Úroveň autonomie",
             "sentinel_runtime_override_ttl_minutes": "Doba platnosti změny autonomie (minuty)",
+            "sentinel_auto_exec_canary_mode": "Zkušební režim automatických akcí",
+            "sentinel_auto_execute_allowed_services": "Povolené automatické akce",
+            "sentinel_auto_execute_max_actions_per_hour": "Nejvíce automatických akcí za hodinu",
             "sentinel_daily_digest_enabled": "Povolit denní souhrn oznámení",
             "sentinel_daily_digest_time": "Čas denního souhrnu (HH:MM:SS)",
             "sentinel_persistent_record": "Uchovat plný text každého odeslaného upozornění v oznámeních Home Assistant",
@@ -309,7 +320,7 @@
           "data_description": {
             "sentinel_outdoor_temperature_entity": "Volitelné. Entita počasí nebo senzor venkovní teploty pro teplotu, která se zobrazí, když výkonové upozornění vysvětluje vytápění nebo chlazení. Když zůstane prázdné, použije se první entita počasí.",
             "explain_enabled": "Nechá model formulovat znění každého upozornění místo pevného shrnutí daného pravidla. Mění to pouze to, jak se upozornění čte -- nikdy to, zda ho dostanete; o tom rozhoduje LLM triáž výše. Stojí to jedno volání modelu na každé skutečně odeslané upozornění a probíhá až po triáži, takže potlačený nález se sem nikdy nedostane. Upozornění na zabezpečení Home Assistant a sítě a upozornění na vypnutí alarmu si vždy ponechají své přesné znění a nejsou tím ovlivněna. Chcete-li toto znění v jiném jazyce, nastavte níže jazyk vysvětlení nálezu. Ve výchozím stavu vypnuto.",
-            "sentinel_response_language": "Jazyk, ve kterém LLM generuje vysvětlení nálezu zobrazované v oznámeních, např. „Czech“. Ponechte prázdné pro angličtinu. Název/shrnutí discovery kandidátů a rozhodnutí/reason_code/shrnutí triáže tím nejsou ovlivněny -- ta jsou strojově zpracovávána a vždy zůstávají v angličtině.",
+            "sentinel_response_language": "Jazyk, ve kterém LLM generuje vysvětlení nálezu zobrazované v oznámeních, např. „Czech“. Ponechte prázdné pro angličtinu. Návrhy pravidel a rozhodnutí triáže tím nejsou ovlivněny: zpracovává je kód Sentinelu, proto vždy zůstávají v angličtině.",
             "sentinel_rule_entity_exclusions_all": "Vyberte entity, které má Sentinel všude ignorovat -- např. šablonový zámek na dotykovém panelu, který jen zrcadlí stav jiné entity. Vyloučené entity se vyřadí z nálezů všech pravidel a už Sentinel neprobouzejí, takže skutečná anomálie, která se jich týká, se zachytí až při dalším cyklu (výchozí 5 minut). Nevylučujte kameru, zámek ani alarm, u kterých chcete okamžitá upozornění.",
             "sentinel_rule_entity_exclusions": "Pro vyloučení entity jen z jednoho konkrétního pravidla (ne ze všech) a pro vzory se zástupnými znaky, např. camera.map_*, které výběr entit výše neumí uložit. Očekává objekt JSON, jehož klíče jsou typy anomálií a hodnoty seznamy ID entit; klíč \"*\" znamená všechna pravidla. Příklady najdete v dokumentaci Sentinelu. Většina lidí tohle nepotřebuje -- použijte výběr entit výše.",
             "sentinel_triage_enabled": "Provede jedno volání LLM navíc pro každý nález, které může potlačit málo hodnotná upozornění. Vyžaduje nakonfigurovaný chat model a úroveň autonomie Sentinelu 1 nebo vyšší -- při úrovni 0 nemá přepínač žádný účinek. Model může nález pouze potlačit nebo propustit -- nikdy jej nemění, nevytváří ani podle něj nejedná a při jakékoli chybě nebo vypršení limitu nález projde. Ve výchozím stavu vypnuto.",
@@ -322,8 +333,14 @@
             "sentinel_network_audit_share_details": "Při zapnutí předá bezpečnostní audit chatovacího agenta chatovacímu modelu podrobnosti nálezů (názvy zařízení, porty, názvy tokenů), aby je mohl vysvětlit. Při vypnutí dostane model jen počty, závažnosti a pevné názvy a úplná zpráva se odešle jako trvalé oznámení Home Assistantu, pokud se ptal správce (hlasový satelit nebo účet bez práv správce dostane jen souhrn). Síťové adresy jsou v obou případech redigovány. Ve výchozím stavu zapnuto.",
             "sentinel_ha_token_stale_days": "Stáří ve dnech, po jehož překročení je dlouhodobý přístupový token nahlášen. Home Assistant nezaznamenává, kdy je dlouhodobý token použit, takže stáří je jediný dostupný údaj a upozornění doporučuje staré tokeny obměnit. Výchozí 90.",
             "sentinel_auth_ip_retention_days": "Jak dlouho zůstává adresa, ze které byl použit přístupový token, v inventáři bezpečnostního auditu. Adresy se ukládají jako jednosměrné haše, nikdy v čitelné podobě, a na token se jich uchovává nejvýše 20. Výchozí 90 dní.",
-            "sentinel_autonomy_level": "Úroveň, na které Sentinel běží, když není nastavena jiná; platí i po restartu a po základním nastavení. 0 je pasivní: upozornění na zjištění i denní souhrn ustanou; zjištění se dál zaznamenávají. Změna zjištěná mezitím (nové zařízení, správce nebo token, veřejná IP adresa nebo mapování portu) se ohlásí, až úroveň zvýšíte, a stav, který stále trvá, se ohlásí znovu po uplynutí své prodlevy. Oznámení o výchozích hodnotách a jednorázová oznámení po nastavení se zobrazují dál. 1 upozorňuje. Úrovně 2 a 3 jsou vyhrazeny pro automatické akce, které zatím nejsou k dispozici; dnes upozorňují stejně jako úroveň 1. Úroveň v platnosti ukazuje atribut autonomy_level senzoru stavu Sentinelu. Úroveň nastavená službou sentinel_set_autonomy_level skončí po uplynutí doby platnosti, restartem nebo změnou tohoto nastavení.",
-            "sentinel_runtime_override_ttl_minutes": "Jak dlouho platí úroveň nastavená službou sentinel_set_autonomy_level, než se Sentinel vrátí k nastavené úrovni autonomie. Skončí i restartem."
+            "sentinel_autonomy_level": "Úroveň, na které Sentinel běží, když není nastavena jiná; platí i po restartu a po základním nastavení. 0 je pasivní: upozornění na zjištění i denní souhrn ustanou; zjištění se dál zaznamenávají. Změna zjištěná mezitím (nové zařízení, správce nebo token, veřejná IP adresa nebo mapování portu) se ohlásí, až úroveň zvýšíte, a stav, který stále trvá, se ohlásí znovu po uplynutí své prodlevy. Oznámení o výchozích hodnotách a jednorázová oznámení po nastavení se zobrazují dál. 1 upozorňuje. Úrovně 2 a 3 jsou určeny pro automatické akce. Sentinel zatím sám nejedná: tyto úrovně upozorňují jako úroveň 1 a se zapnutým zkušebním režimem níže upozornění navíc řekne, co by Sentinel udělal. Úroveň v platnosti ukazuje atribut „Autonomy level“ senzoru „Sentinel Health“. Úroveň nastavená akcí „Set sentinel autonomy level“ skončí po uplynutí doby platnosti, restartem nebo změnou tohoto nastavení. Změna tohoto nastavení se na PIN pro zvýšení úrovně neptá: PIN chrání jen akci.",
+            "sentinel_runtime_override_ttl_minutes": "Jak dlouho platí úroveň nastavená akcí „Set sentinel autonomy level“, než se Sentinel vrátí k nastavené úrovni autonomie. Skončí i restartem.",
+            "sentinel_auto_exec_canary_mode": "Na úrovni autonomie 2 nebo 3 přibude v upozornění řádek o tom, co by Sentinel udělal sám. Nic se nespustí: Sentinel zatím sám nejedná. Hlásí se jen akce povolená níže a nikdy akce u něčeho, na co se vztahuje pravidlo PIN pro kritické akce. Upozornění s tímto řádkem přeskočí třídění pomocí LLM. Každá zásuvka se hlásí jednou za dobu nepřítomnosti, stejně jako by se vypnula jen jednou. Nastavení úrovně 0 nebo 1 akcí „Set sentinel autonomy level“ zkušební režim zastaví, dokud touto akcí znovu nenastavíte úroveň 2 nebo 3 (s PIN kódem, je-li PIN pro zvýšení úrovně zapnutý) nebo nezměníte úroveň autonomie výše. Ve výchozím stavu vypnuto.",
+            "sentinel_auto_execute_allowed_services": "Akce, které smí Sentinel provést sám. Dnes je jediná: vypnutí zásuvek ze seznamu výše, když jsou všichni pryč. Akce, která není vybrána, zůstává na vás a zkušební režim ji nehlásí. Ve výchozím stavu prázdné.",
+            "sentinel_auto_execute_max_actions_per_hour": "Nejvyšší počet automatických akcí za kteroukoli hodinu. Po jeho překročení zůstává akce na vás a s upozorněním se naloží jako s každým jiným. Zkušební režim počítá to, co by spustil.",
+            "sentinel_away_plugs": "Nepovinné. Chytré zásuvky (entity switch), které nemají zůstat zapnuté v prázdném domě, například sušička nebo žehlička. Zásuvka ze seznamu, která je stále zapnutá poté, co jsou všichni níže uvedenou dobu pryč, vyvolá upozornění. Nic mimo tento seznam se nehlásí. Je potřeba alespoň jedna entita osoby; osoba s neznámým nebo nedostupným stavem se nepočítá jako nepřítomná. Prázdný seznam pravidlo vypne.",
+            "sentinel_require_pin_for_level_increase": "Když je zapnuto, akce „Set sentinel autonomy level“ vyžaduje PIN ke zvýšení úrovně nad úroveň v platnosti i nad nastavenou úroveň autonomie. Změna úrovně autonomie v tomto formuláři se na PIN neptá. Uložením PIN se tato volba zapne; chcete-li ji vypnout, zrušte zaškrtnutí a pole PIN nechte prázdné.",
+            "critical_action_pin": "Vyžaduje se, když akce „Set sentinel autonomy level“ zvyšuje úroveň. Změna úrovně autonomie v tomto formuláři se na něj neptá. Prázdné pole zachová uložený PIN, pokud zůstane zaškrtnuto „Vyžadovat PIN pro zvýšení úrovně autonomie“."
           }
         }
       }
@@ -456,8 +473,13 @@
       "options": {
         "0": "0 – Pasivní (bez upozornění na zjištění)",
         "1": "1 – Upozornění (výchozí)",
-        "2": "2 – Upozornění (automatické akce: v budoucnu)",
-        "3": "3 – Upozornění (automatické akce: v budoucnu)"
+        "2": "2 – Upozornění (automatické akce: jen zkušební režim)",
+        "3": "3 – Upozornění (automatické akce: jen zkušební režim)"
+      }
+    },
+    "sentinel_auto_execute_allowed_services": {
+      "options": {
+        "switch_turn_off": "Vypnout zásuvku ze seznamu, která zůstala zapnutá, když jsou všichni pryč"
       }
     }
   },
@@ -495,6 +517,7 @@
           "video_analyzer_mode": "Režim video analyzátoru",
           "video_analyzer_uniqueness_enabled": "Povolit filtr snímků dHash (perceptuální hash)",
           "video_analyzer_event_recording_enabled": "Analyzovat nahrávky událostí Ring (ring-mqtt, Ring Protect)",
+          "video_analyzer_recording_max_frames": "Počet analyzovaných snímků z nahrávky události",
           "video_analyzer_motion_camera_map": "Pohybový senzor → přepsání kamery (volitelné)",
           "notify_service": "Oznamovací služba video analyzátoru (volitelné)",
           "video_analyzer_notification_cooldown_s": "Prodleva oznámení z kamer (sekundy)",
@@ -513,6 +536,7 @@
           "voice_tool_acknowledgement": "Hlasové potvrzení (pouze hlas)",
           "voice_tool_acknowledgement_timing": "Kdy říct potvrzení",
           "speaker_sensors": "Senzory rozpoznání mluvčího",
+          "voxprint_wait": "Krátce počkat na Voxprint",
           "memory_max_per_person": "Max. vzpomínek na osobu",
           "tool_retrieval_limit": "Limit načítání nástrojů",
           "tool_relevance_threshold": "Práh relevance nástrojů",
@@ -531,13 +555,15 @@
           "voice_tool_acknowledgement": "Hlasový satelit ho řekne, zatímco agent na dotazu pracuje, aby pomalou otázku nenásledovalo ticho (například „Moment.“). Pouze u hlasových dotazů, nejvýše jednou za odpověď; kdy zazní, určuje další volba. Vyžaduje převod textu na řeč z HGA nebo jiný streamovací. Napište ho v jazyce svého asistenta. Ponechte prázdné pro vypnutí.",
           "voice_tool_acknowledgement_timing": "Hned po spuštění agenta pokryje celé čekání včetně doby, než lokální model řekne první slovo, ale zazní i před odpovědí, která nástroje nepotřebuje (proto volte neutrální znění, např. „Moment.“). Před prvním voláním nástroje zazní jen u dotazů, které nástroje používají, až poté, co model začne.",
           "speaker_sensors": "Senzory z libovolné integrace, které uvádějí osobu rozpoznanou hlasovým satelitem (například senzor „Speaker“ z Pulsaru). Každý senzor musí patřit zařízení satelitu a platí jen pro dotazy z něj. Agent se dozví, kdo mluví, pouze kvůli přizpůsobení odpovědí, a každý hlas má vlastní historii; hlas, jehož jméno odpovídá osobě, používá i její paměť. Ponechte prázdné pro vypnutí.",
+          "voxprint_wait": "Při poslechu počká na výsledek Voxprintu nejvýš 200 ms.",
           "memory_max_per_person": "Kolik dlouhodobých vzpomínek si může jedna osoba uchovat. 0 znamená bez omezení. Po dosažení limitu asistent oznámí, že je paměť plná, a nic nového neuloží; úprava existující vzpomínky stále funguje. Vzpomínky spravujte kartou HGA memory.",
           "tool_retrieval_limit": "Maximální počet nástrojů k načtení na základě sémantické podobnosti s dotazem uživatele.",
           "tool_relevance_threshold": "Minimální skóre sémantické podobnosti (0.0 až 1.0) vyžadované pro načtení nástroje.",
           "tool_exclusions": "Nástroje označené zde se modelu nikdy nenabídnou a nikdy se nespustí, ani když si o ně model výslovně řekne. Ponechte prázdné, aby byly dostupné všechny nástroje všech vybraných API. Nástroje, které server přidá později, jsou ve výchozím stavu dostupné.",
           "tool_inclusions": "Nástroje označené zde se modelu nabídnou vždy: přidávají se po vektorovém vyhledávání nástrojů, nad rámec limitu vyhledávání. Hodí se pro univerzální nástroje, například webové vyhledávání, které sémantické vyhledávání nemusí vybrat. Model sám rozhodne, zda je použije. Nástroj nemůže být zároveň vyloučený a vždy zahrnutý.",
           "video_analyzer_uniqueness_enabled": "Přeskočit vizuálně téměř identické snímky před analýzou VLM. Varování: povolení této funkce odstraní kontext pohybu mezi snímky, který souhrnný model používá k popisu pohybu. Povolte pouze v případě, že statická scéna generuje nadměrné duplikáty a akceptujete ztrátu kontinuity pohybu.",
-          "video_analyzer_event_recording_enabled": "Když entita event_select z ring-mqtt zveřejní podepsanou recordingUrl s novým eventId, stáhne se MP4 dané události, pomocí ffmpeg se z něj vyberou až 8 snímků a analyzují se místo uchovaného intervalového snímku, který u bateriových kamer může být až 10 minut starší než událost. Vyžaduje předplatné Ring Protect (kamery bez recordingUrl dál používají snímky) a binárku ffmpeg, kterou oficiální obraz Home Assistant obsahuje.",
+          "video_analyzer_event_recording_enabled": "Když entita event_select z ring-mqtt zveřejní podepsanou recordingUrl s novým eventId, stáhne se MP4 dané události, pomocí ffmpeg se z něj vyberou až tolik snímků, kolik je nastaveno níže (výchozí 8), a analyzují se místo uchovaného intervalového snímku, který u bateriových kamer může být až 10 minut starší než událost. Vyžaduje předplatné Ring Protect (kamery bez recordingUrl dál používají snímky) a binárku ffmpeg, kterou oficiální obraz Home Assistant obsahuje.",
+          "video_analyzer_recording_max_frames": "Kolik snímků z jedné nahrávky události Ring se analyzuje, 1 až 8 (výchozí 8). Každý snímek je jedno volání modelu kamery, takže nižší počet uvolní GPU dříve, například pro hlasový požadavek na stejném serveru, za cenu menšího pohledu na událost. Snímky jsou rozloženy rovnoměrně po celém klipu, včetně prvního a posledního; jediný snímek je ten prostřední. Nemění počet oznámení: každá nahrávka pošle nejvýše jedno; k tomu slouží prodlevy oznámení.",
           "video_analyzer_motion_camera_map": "Jedno přepsání na řádek: binary_sensor.X_motion: camera.Y — použijte, když automatické rozpoznávání vybere špatnou kameru. Ponechte prázdné pro spoléhání na rozpoznávání založené na zařízení a názvu.",
           "critical_action_safe_scripts": "Agent spouští tyto skripty bez PIN, ať jejich kroky dělají cokoli. Vyberte jen skripty, kterým důvěřujete, například ten, který předá příkaz tomuto agentovi ke spuštění později: tento příkaz se při spuštění znovu kontroluje na PIN. Pravidlo kritické akce, které skript jmenuje, nebo automatizace, kterou jeho běh spustí a která provede kritickou akci, PIN stále vyžaduje."
         }
@@ -554,6 +580,14 @@
     }
   },
   "issues": {
+    "feature_held_local": {
+      "title": "Funkce se zastavila, místo aby přešla na cloudového poskytovatele modelů",
+      "description": "Tyto funkce běžely na místním poskytovateli modelů (Model Provider), který byl smazán, a jediní zbývající poskytovatelé, kteří by je mohli obsloužit, jsou cloudoví: {features}.\n\nHome Generative Agent sám nepřesouvá funkci z místního poskytovatele na cloudového, protože by se text konverzace, snímky z kamer nebo stav domácnosti odesílaly službě, kterou jste pro ni nevybrali. Žádná z uvedených funkcí nespouští model, dokud jí nevyberete poskytovatele: zastavená funkce Conversation nemůže odpovídat, Camera Image Analysis neanalyzuje snímky, Conversation Summary a Embeddings přestanou shrnovat a ukládat vzpomínky a zastavená funkce Sentinel Model vypne třídění, objevování pravidel a vysvětlení v Sentinelu. Pravidla Sentinelu a jejich oznámení fungují dál.\n\nOprava: otevřete **Nastavení → Zařízení a služby → Home Generative Agent**, otevřete každou uvedenou funkci a vyberte jejího poskytovatele modelů, nebo přidejte místního poskytovatele modelů. Tento problém zmizí, jakmile má každá uvedená funkce poskytovatele."
+    },
+    "model_provider_not_configured": {
+      "title": "Home Generative Agent nemá žádného poskytovatele modelů",
+      "description": "Tato položka nemá žádného poskytovatele modelů (Model Provider), takže neběží žádný konverzační, obrazový ani embeddingový model: konverzační agent nemůže odpovídat, snímky z kamer se neanalyzují a třídění a objevování pravidel v Sentinelu jsou vypnuté. Pravidla Sentinelu a jejich oznámení fungují dál, stejně jako poskytovatelé převodu řeči na text a textu na řeč, kteří se nastavují zvlášť. Buď ještě žádný nebyl přidán, nebo byl smazán ten poslední. Dřívější verze pak bez upozornění použily server Ollama na výchozí adrese (`http://localhost:11434`); server nyní tyto funkce obsluhuje jen tehdy, když je nastaven jako poskytovatel modelů.\n\nOprava: otevřete **Nastavení → Zařízení a služby → Home Generative Agent** a přidejte **Model Provider**. Funkce, které o svého poskytovatele přišly, pak poběží na novém, s výjimkou funkcí, které běžely na místním poskytovateli: ty se na cloudového nepřesouvají, vypíše je druhé hlášení a poskytovatele jim vyberete sami. Chcete-li poskytovatele a model zvolit, otevřete danou funkci (například **Conversation**). Toto hlášení zmizí, jakmile se položka načte s poskytovatelem modelů."
+    },
     "database_not_configured": {
       "title": "Home Generative Agent běží bez databáze",
       "description": "Tato položka nemá podpoložku Databáze, takže běží pouze s úložištěm v paměti. Historie konverzací se ztrácí při každém znovunačtení nebo restartu, dlouhodobá paměť (shrnutí konverzací, vybavování aktivity kamer, souhlas s aktivací alarmu) a rozpoznávání obličejů (galerie osob) nejsou k dispozici a detektor anomálií Sentinel podle základní linie (baseline) je vypnutý. Pravidla Sentinelu, oznámení a auditní stopa fungují dál.\n\nPodpoložku Databáze vytváří **+ Nastavení** (*+ Setup*) na stránce integrace: režim **Základní** ji vytvoří s doporučenými výchozími hodnotami, pokud se k nim dokáže připojit, a režim **Pokročilý** končí krokem **Nastavení databáze**, který před uložením otestuje připojení. Do tohoto stavu se dostanete tím, že po přidání integrace nespustíte **+ Nastavení**, režimem **Základní**, když se nemohl připojit k výchozí databázi, nebo zavřením pokročilého průvodce v tomto posledním kroku (funkce se ukládají před ním, takže se položka stále načte).\n\nOpravíte to v **Nastavení → Zařízení a služby → Home Generative Agent**: klikněte na **+ Nastavení**, zvolte **Pokročilý**, projděte funkce a vyplňte formulář **Nastavení databáze**. S přibaleným doplňkem PostgreSQL with pgvector jsou výchozí hodnoty (`localhost`, port `5432`, databáze `ha_db`, uživatel `ha_user`) správné. Tento problém zmizí, jakmile se položka načte s podpoložkou Databáze."
@@ -623,6 +657,82 @@
     "llm_api_admin_only_selection": {
       "title": "Vybraná LLM API agenta se načítají jen pro správce",
       "description": "Výběr **Ovládat Home Assistant** obsahuje pouze {apis}, které Home Assistant načítá jen pro konverzaci zahájenou správcem. Hlasový satelit, automatizace nebo uživatel bez práv správce dostane chybu \"No LLM APIs could be loaded\".\n\nOpravíte to v **Nastavení → Zařízení a služby → Home Generative Agent → Nastavit**, kde v poli **Ovládat Home Assistant** vyberte také **Assist** nebo jiné API. Tento problém zmizí, jakmile se položka znovu načte s výběrem, který lze načíst pro každou konverzaci."
+    },
+    "retired_openai_model": {
+      "title": "Funkce používá model OpenAI, který OpenAI vypíná",
+      "description": "Od uvedeného data OpenAI odmítá každý požadavek na tyto modely a funkce přestane fungovat:\n\n{features}\n\nKaždý řádek uvádí funkci, model, který nyní používá, model, který máte vybrat místo něj, a datum vypnutí u OpenAI. Nastavení uložilo do každé funkce tehdejší výchozí model, takže aktualizace Home Generative Agent ho nezměnila.\n\nOpravíte to v **Nastavení → Zařízení a služby → Home Generative Agent**, kde otevřete každou uvedenou funkci (například **Conversation**) a vyberete model uvedený za šipkou. Tento problém zmizí, jakmile se položka znovu načte a žádná funkce už tyto modely nepoužívá."
+    },
+    "retired_openai_model_shut_down": {
+      "title": "Model OpenAI funkce byl vypnut: její požadavky selhávají",
+      "description": "OpenAI tyto modely vypnulo a odmítá každý požadavek na ně, takže tyto funkce nefungují:\n\n{features}\n\nKaždý řádek uvádí funkci, model, který používá, model, který máte vybrat místo něj, a datum, kdy jej OpenAI vypnulo.\n\nOpravíte to v **Nastavení → Zařízení a služby → Home Generative Agent**, kde otevřete každou uvedenou funkci (například **Conversation**) a vyberete model uvedený za šipkou. Tento problém zmizí, jakmile se položka znovu načte a žádná funkce už tyto modely nepoužívá."
+    },
+    "retired_openai_compatible_model": {
+      "title": "Funkce na poskytovateli kompatibilním s OpenAI používá model OpenAI, který OpenAI vypíná",
+      "description": "Tyto funkce nebo jejich záložní poskytovatelé volají přímo API OpenAI přes poskytovatele typu **OpenAI Compatible**, a to s modelem, který OpenAI od uvedeného data přestane poskytovat:\n\n{features}\n\nKaždý řádek uvádí funkci a jejího poskytovatele (v závorce, nebo za ↪, je-li to záložní poskytovatel funkce), model, který používá, model, který vybrat místo něj, a datum vypnutí u OpenAI. Poskytovatel typu OpenAI Compatible používá vždy Chat Completions, zatímco modely GPT-6 potřebují pro volání nástrojů s uvažováním rozhraní Responses API od OpenAI, které používá jen poskytovatel typu **OpenAI**. Vybrat nový model u stejného poskytovatele proto nestačí.\n\nOprava: otevřete **Nastavení → Zařízení a služby → Home Generative Agent** a pokud ho ještě nemáte, přidejte poskytovatele modelů typu **OpenAI** se svým klíčem API. Pak otevřete každou uvedenou funkci (například **Conversation**), vyberte tohoto poskytovatele místo toho v závorce a vyberte model uvedený za šipkou. U řádku s ↪ nastavte záložní poskytovatele funkce tak, aby mezi nimi poskytovatel za ↪ nebyl, nebo tohoto poskytovatele smažte. Funkce, kterou jste vypnuli, stále používá svůj model na poskytovateli, kterého pro ni vybere nastavení, a funkce bez zvoleného poskytovatele přejde na libovolného schopného poskytovatele: funkci znovu přidejte, nebo jí zvolte poskytovatele a záložní poskytovatele, nebo uvedeného poskytovatele smažte. Tento problém zmizí, jakmile se položka znovu načte a žádná funkce už tyto modely nepoužívá."
+    },
+    "retired_openai_compatible_model_shut_down": {
+      "title": "Funkce na poskytovateli kompatibilním s OpenAI používá model OpenAI, který byl vypnut: její požadavky selhávají",
+      "description": "OpenAI tyto modely vypnulo a nyní odmítá každý požadavek na ně, takže tyto funkce nebo jejich záložní poskytovatelé nefungují. Volají přímo API OpenAI přes poskytovatele typu **OpenAI Compatible**:\n\n{features}\n\nKaždý řádek uvádí funkci a jejího poskytovatele (v závorce, nebo za ↪, je-li to záložní poskytovatel funkce), model, který používá, model, který vybrat místo něj, a datum, kdy jej OpenAI vypnulo. Poskytovatel typu OpenAI Compatible používá vždy Chat Completions, zatímco modely GPT-6 potřebují pro volání nástrojů s uvažováním rozhraní Responses API od OpenAI, které používá jen poskytovatel typu **OpenAI**. Vybrat nový model u stejného poskytovatele proto nestačí.\n\nOprava: otevřete **Nastavení → Zařízení a služby → Home Generative Agent** a pokud ho ještě nemáte, přidejte poskytovatele modelů typu **OpenAI** se svým klíčem API. Pak otevřete každou uvedenou funkci (například **Conversation**), vyberte tohoto poskytovatele místo toho v závorce a vyberte model uvedený za šipkou. U řádku s ↪ nastavte záložní poskytovatele funkce tak, aby mezi nimi poskytovatel za ↪ nebyl, nebo tohoto poskytovatele smažte. Funkce, kterou jste vypnuli, stále používá svůj model na poskytovateli, kterého pro ni vybere nastavení, a funkce bez zvoleného poskytovatele přejde na libovolného schopného poskytovatele: funkci znovu přidejte, nebo jí zvolte poskytovatele a záložní poskytovatele, nebo uvedeného poskytovatele smažte. Tento problém zmizí, jakmile se položka znovu načte a žádná funkce už tyto modely nepoužívá."
+    },
+    "retired_openai_model_proxy": {
+      "title": "Funkce možná používá model OpenAI, který OpenAI vypíná",
+      "description": "Tyto funkce běží na serveru kompatibilním s OpenAI pod názvem modelu, který OpenAI k uvedenému datu vypíná nebo už vypnulo:\n\n{features}\n\nPokud tento server předává požadavky OpenAI (například LiteLLM nebo OpenRouter), jeho požadavky na tyto modely od toho data selžou. Home Generative Agent to odsud nepozná. Server, který pod tímto názvem poskytuje vlastní model, se to netýká, a Azure OpenAI vyřazuje modely podle vlastních termínů.\n\nKaždý řádek uvádí funkci, model, který nyní používá, model OpenAI, který vybrat místo něj, a datum vypnutí u OpenAI. Pokud server předává požadavky OpenAI, otevřete **Nastavení → Zařízení a služby → Home Generative Agent**, otevřete každou uvedenou funkci (například **Conversation**) a vyberte model uvedený za šipkou pod názvem, který mu dává váš server. Poskytovatel typu OpenAI Compatible používá vždy Chat Completions a modely GPT-6 potřebují pro volání nástrojů s uvažováním rozhraní Responses API od OpenAI, takže pro **Conversation** může být potřeba poskytovatel typu **OpenAI**. Pokud server požadavky OpenAI nepředává, zvolte **Ignorovat**. Tento problém zmizí, jakmile žádná funkce tyto názvy modelů na kompatibilním serveru nepoužívá."
+    },
+    "retired_openai_tts_model": {
+      "title": "Poskytovatel převodu textu na řeč používá řečový model OpenAI, který OpenAI vypíná",
+      "description": "Od uvedeného data OpenAI odmítá všechny požadavky na tyto řečové modely:\n\n{features}\n\nKaždý řádek uvádí poskytovatele TTS, jeho uložený model, model, který jej nahrazuje, a datum vypnutí u OpenAI. Od tohoto data Home Generative Agent mluví náhradním modelem, takže řeč dál funguje. Náhradní model má jiné ceny a nemá hlasy Fable, Nova ani Onyx: poskytovatel s jedním z nich mluví hlasem Marin.\n\nChcete-li přejít hned, nebo si hlas vybrat sami, otevřete **Nastavení → Zařízení a služby → Home Generative Agent**, otevřete každého uvedeného poskytovatele TTS a vyberte model uvedený za šipkou. Tento problém zmizí, jakmile žádný poskytovatel TTS volající OpenAI nebude mít tyto modely uložené."
+    },
+    "retired_openai_stt_model": {
+      "title": "Poskytovatel převodu řeči na text používá model OpenAI, který OpenAI vypíná",
+      "description": "Od uvedeného data OpenAI odmítá všechny požadavky na tyto přepisovací modely:\n\n{features}\n\nKaždý řádek uvádí poskytovatele STT, jeho uložený model, model, který jej nahrazuje, a datum vypnutí u OpenAI. Den před tímto datem začne Home Generative Agent přepisovat náhradním modelem, takže hlasový vstup dál funguje. Náhradní model má jiné ceny. Neumí překládat: má-li poskytovatel s modelem whisper-1 zapnutou volbu **Přeložit do angličtiny**, řeč se pak přepíše v jazyce, kterým se mluví. Místní poskytovatel s modelem whisper překládat umí dál.\n\nChcete-li přejít hned, otevřete **Nastavení → Zařízení a služby → Home Generative Agent**, otevřete každého uvedeného poskytovatele STT a vyberte model uvedený za šipkou. Byla-li zapnutá volba **Přeložit do angličtiny**, vypněte ji a do pole **Jazyk** zadejte jazyk, kterým se mluví, nebo je nechte prázdné. Tento problém zmizí, jakmile žádný poskytovatel STT volající OpenAI nebude mít tyto modely uložené."
+    },
+    "sentinel_discovery_failing_timeout": {
+      "title": "Zjišťování Sentinelu opakovaně překračuje časový limit",
+      "description": "Model, na kterém běží zjišťování Sentinelu (**{model}**), v několika posledních cyklech neodpověděl do 60 sekund. Dokud potíže trvají, nevznikají návrhy nových pravidel. Pravidla Sentinelu běží dál, ale filtrování a vysvětlení upozornění používají stejný model, takže mohou být také ovlivněny.\n\nNejprve ověřte, že je jeho server zapnutý a dostupný. Pokud ano, obvyklou příčinou je přetížený server nebo nedostatek paměti GPU: sdílejí ji všechny modely na stejném serveru, takže velký konverzační model může model Sentinelu vytlačit a ten se pak musí pro každý požadavek načítat znovu. Vyberte menší model pro funkci **Conversation** nebo **Sentinel Model**, nebo jednu z nich přesuňte na jiný server.\n\nTento problém zmizí po dalším dokončeném cyklu. Chcete-li ho vyzkoušet hned, spusťte akci **home_generative_agent.trigger_sentinel_discovery**. Atribut `discovery_last_success` senzoru Sentinel Health ukazuje, kdy byl cyklus naposledy dokončen. Pokud návrhy pravidel nepoužíváte, vypněte zjišťování v pokročilém nastavení Sentinelu."
+    },
+    "sentinel_discovery_failing_llm_error": {
+      "title": "Požadavky zjišťování Sentinelu na model opakovaně selhávají",
+      "description": "Požadavky zjišťování Sentinelu na jeho model (**{model}**) selhaly v několika posledních cyklech. Dokud potíže trvají, nevznikají návrhy nových pravidel. Pravidla Sentinelu běží dál, ale filtrování a vysvětlení upozornění používají stejný model, takže mohou být také ovlivněny.\n\nChybu poskytovatele najdete v protokolu Home Assistantu pod textem \"Discovery LLM call failed\". Poté ověřte, že je poskytovatel dostupný, jeho API klíč je platný a model je nainstalovaný nebo stále nabízený.\n\nTento problém zmizí po dalším dokončeném cyklu. Chcete-li ho vyzkoušet hned, spusťte akci **home_generative_agent.trigger_sentinel_discovery**. Atribut `discovery_last_success` senzoru Sentinel Health ukazuje, kdy byl cyklus naposledy dokončen. Pokud návrhy pravidel nepoužíváte, vypněte zjišťování v pokročilém nastavení Sentinelu."
+    },
+    "sentinel_discovery_failing_invalid_output": {
+      "title": "Zjišťování Sentinelu nemůže použít odpovědi modelu",
+      "description": "Model, na kterém běží zjišťování Sentinelu (**{model}**), v několika posledních cyklech vrátil prázdnou odpověď nebo něco jiného než požadovaný JSON. Dokud potíže trvají, nevznikají návrhy nových pravidel. Pravidla Sentinelu běží dál, ale filtrování a vysvětlení upozornění používají stejný model, takže mohou být také ovlivněny.\n\nMalé modely to dělají často. Vyberte jiný model pro funkci **Sentinel Model** (nebo pro **Conversation**, pokud funkci Sentinel Model nemáte). Ladicí protokol ukazuje začátek každé nepoužitelné odpovědi.\n\nTento problém zmizí po dalším dokončeném cyklu. Chcete-li ho vyzkoušet hned, spusťte akci **home_generative_agent.trigger_sentinel_discovery**. Atribut `discovery_last_success` senzoru Sentinel Health ukazuje, kdy byl cyklus naposledy dokončen. Pokud návrhy pravidel nepoužíváte, vypněte zjišťování v pokročilém nastavení Sentinelu."
+    },
+    "sentinel_discovery_failing_deferred": {
+      "title": "Na zjišťování Sentinelu se u modelu nikdy nedostane řada",
+      "description": "Konverzace a analýza kamer mají na místním modelu přednost a v několika posledních cyklech nezbyl na zjišťování Sentinelu čas (model: **{model}**). Dokud potíže trvají, nevznikají návrhy nových pravidel. Pravidla Sentinelu běží dál, ale filtrování a vysvětlení upozornění používají stejný model, takže mohou být také ovlivněny.\n\nAnalyzujte méně snímků z kamer, nebo dejte funkci **Sentinel Model** vlastní server.\n\nTento problém zmizí po dalším dokončeném cyklu. Chcete-li ho vyzkoušet hned, spusťte akci **home_generative_agent.trigger_sentinel_discovery**. Atribut `discovery_last_success` senzoru Sentinel Health ukazuje, kdy byl cyklus naposledy dokončen. Pokud návrhy pravidel nepoužíváte, vypněte zjišťování v pokročilém nastavení Sentinelu."
+    },
+    "sentinel_discovery_failing_no_model": {
+      "title": "Zjišťování Sentinelu nemá model, na kterém by běželo",
+      "description": "Zjišťování Sentinelu nemělo v několika posledních cyklech k dispozici model: není pro něj nastaven poskytovatel, nebo poskytovatel při načítání Home Generative Agent neodpověděl či odmítl API klíč. Dokud potíže trvají, nevznikají návrhy nových pravidel. Pravidla Sentinelu běží dál, ale filtrování a vysvětlení upozornění používají stejný model, takže mohou být také ovlivněny.\n\nOtevřete **Nastavení → Zařízení a služby → Home Generative Agent** a zkontrolujte poskytovatele funkce **Sentinel Model** (nebo **Conversation**, pokud funkci Sentinel Model nemáte). Poskytovatel, který neodpověděl, se zkouší znovu automaticky. Po opravě chybného API klíče se s ním integrace znovu načte.\n\nTento problém zmizí po dalším dokončeném cyklu. Chcete-li ho vyzkoušet hned, spusťte akci **home_generative_agent.trigger_sentinel_discovery**. Atribut `discovery_last_success` senzoru Sentinel Health ukazuje, kdy byl cyklus naposledy dokončen. Pokud návrhy pravidel nepoužíváte, vypněte zjišťování v pokročilém nastavení Sentinelu."
+    },
+    "sentinel_discovery_failing_error": {
+      "title": "Zjišťování Sentinelu opakovaně selhává",
+      "description": "Zjišťování Sentinelu v několika posledních cyklech skončilo neočekávanou chybou, před dotazem na model nebo po něm. Dokud potíže trvají, nevznikají návrhy nových pravidel. Pravidla Sentinelu běží dál.\n\nV protokolu Home Assistantu vyhledejte \"Discovery cycle failed unexpectedly\" nebo \"Failed to build snapshot for discovery\" a chybu i s řádky protokolu nahlaste na stránce projektu na GitHubu.\n\nTento problém zmizí po dalším dokončeném cyklu. Chcete-li ho vyzkoušet hned, spusťte akci **home_generative_agent.trigger_sentinel_discovery**. Atribut `discovery_last_success` senzoru Sentinel Health ukazuje, kdy byl cyklus naposledy dokončen. Pokud návrhy pravidel nepoužíváte, vypněte zjišťování v pokročilém nastavení Sentinelu."
+    },
+    "sentinel_triage_failing_timeout": {
+      "title": "Filtrování upozornění Sentinelu opakovaně překračuje časový limit",
+      "description": "Model, kterým Sentinel filtruje upozornění (**{model}**), v několika posledních bězích neodpověděl v časovém limitu triáže. Dokud potíže trvají, odchází každé upozornění bez filtrování: žádné se neztratí, ale můžete dostat i ta, která by triáž zadržela. Zjišťování pravidel a vysvětlení upozornění používají stejný model, takže mohou být také ovlivněny.\n\nNejprve ověřte, že je jeho server zapnutý a dostupný. Pokud ano, může být server přetížený nebo mít nedostatek paměti GPU: sdílejí ji všechny modely na stejném serveru, takže velký konverzační model může model Sentinelu vytlačit a ten se pak musí pro každý požadavek načítat znovu. Vyberte menší model pro funkci **Conversation** nebo **Sentinel Model**, nebo jednu z nich přesuňte na jiný server. Pomalý nebo cloudový model může také potřebovat delší **Časový limit triáže (sekundy)** v pokročilém nastavení Sentinelu.\n\nTento problém zmizí po dalším běhu Sentinelu, ve kterém triáž o upozornění rozhodne. Atribut `triage_last_success` senzoru Sentinel Health ukazuje, kdy se to stalo naposledy. Pokud filtrování upozornění nechcete, vypněte **Povolit LLM triáž nálezů** v pokročilém nastavení Sentinelu."
+    },
+    "sentinel_triage_failing_llm_error": {
+      "title": "Požadavky filtrování upozornění Sentinelu na model opakovaně selhávají",
+      "description": "Požadavky filtrování upozornění Sentinelu (triáže) na jeho model (**{model}**) v několika posledních bězích selhaly. Dokud potíže trvají, odchází každé upozornění bez filtrování: žádné se neztratí, ale můžete dostat i ta, která by triáž zadržela. Zjišťování pravidel a vysvětlení upozornění používají stejný model, takže mohou být také ovlivněny.\n\nChybu poskytovatele najdete v logu Home Assistantu u zprávy \"Triage LLM call failed\". Pak ověřte, že je poskytovatel dostupný, jeho API klíč platný a model nainstalovaný nebo stále nabízený.\n\nTento problém zmizí po dalším běhu Sentinelu, ve kterém triáž o upozornění rozhodne. Atribut `triage_last_success` senzoru Sentinel Health ukazuje, kdy se to stalo naposledy. Pokud filtrování upozornění nechcete, vypněte **Povolit LLM triáž nálezů** v pokročilém nastavení Sentinelu."
+    },
+    "sentinel_triage_failing_invalid_output": {
+      "title": "Filtrování upozornění Sentinelu nemůže použít odpovědi svého modelu",
+      "description": "Model, kterým Sentinel filtruje upozornění (**{model}**), v několika posledních bězích odpověděl prázdně nebo něčím jiným než požadovaným JSON. Dokud potíže trvají, odchází každé upozornění bez filtrování: žádné se neztratí, ale můžete dostat i ta, která by triáž zadržela. Zjišťování pravidel a vysvětlení upozornění používají stejný model, takže mohou být také ovlivněny.\n\nMalé modely to dělají často. Vyberte jiný model pro funkci **Sentinel Model** (nebo pro **Conversation**, pokud funkci Sentinel Model nemáte).\n\nTento problém zmizí po dalším běhu Sentinelu, ve kterém triáž o upozornění rozhodne. Atribut `triage_last_success` senzoru Sentinel Health ukazuje, kdy se to stalo naposledy. Pokud filtrování upozornění nechcete, vypněte **Povolit LLM triáž nálezů** v pokročilém nastavení Sentinelu."
+    },
+    "sentinel_triage_failing_deferred": {
+      "title": "Na filtrování upozornění Sentinelu se u modelu nikdy nedostane řada",
+      "description": "Konverzace a analýza kamer mají na místním modelu přednost a v několika posledních bězích nezbyl na filtrování upozornění Sentinelu čas (model: **{model}**). Dokud potíže trvají, odchází každé upozornění bez filtrování: žádné se neztratí, ale můžete dostat i ta, která by triáž zadržela. Zjišťování pravidel a vysvětlení upozornění používají stejný model, takže mohou být také ovlivněny.\n\nAnalyzujte méně snímků z kamer, nebo dejte funkci **Sentinel Model** vlastní server.\n\nTento problém zmizí po dalším běhu Sentinelu, ve kterém triáž o upozornění rozhodne. Atribut `triage_last_success` senzoru Sentinel Health ukazuje, kdy se to stalo naposledy. Pokud filtrování upozornění nechcete, vypněte **Povolit LLM triáž nálezů** v pokročilém nastavení Sentinelu."
+    },
+    "sentinel_triage_failing_no_model": {
+      "title": "Filtrování upozornění Sentinelu nemá model, na kterém by běželo",
+      "description": "Filtrování upozornění Sentinelu (triáž) nemělo v několika posledních bězích žádný model: jeho poskytovatel při načtení Home Generative Agent neodpověděl nebo odmítl API klíč. Dokud potíže trvají, odchází každé upozornění bez filtrování: žádné se neztratí, ale můžete dostat i ta, která by triáž zadržela. Zjišťování pravidel a vysvětlení upozornění používají stejný model, takže mohou být také ovlivněny.\n\nOtevřete **Nastavení → Zařízení a služby → Home Generative Agent** a zkontrolujte poskytovatele funkce **Sentinel Model** (nebo **Conversation**, pokud funkci Sentinel Model nemáte). Poskytovatel, který neodpověděl, se zkusí znovu sám. Po opravě chybného API klíče se integrace s ním znovu načte.\n\nTento problém zmizí po dalším běhu Sentinelu, ve kterém triáž o upozornění rozhodne. Atribut `triage_last_success` senzoru Sentinel Health ukazuje, kdy se to stalo naposledy. Pokud filtrování upozornění nechcete, vypněte **Povolit LLM triáž nálezů** v pokročilém nastavení Sentinelu."
+    },
+    "sentinel_rule_cannot_fire": {
+      "title": "Schválené pravidlo Sentinelu uvádí chybějící entitu",
+      "description": "Každému z těchto schválených pravidel Sentinelu už nejméně hodinu chybí některá entita. Home Assistant nemá stav pro uvedené entity:\n\n{rules}\n\nVětšina pravidel potřebuje každou entitu, kterou uvádí, a nemůže se spustit, dokud každá z nich nemá znovu stav. Pravidlo pro otevřené dveře nebo okna nebo pro pohyb, když nikdo není doma, které sleduje několik senzorů, dál sleduje ostatní a ty zde uvedené už ne. Přejmenovaná, znovu spárovaná, zakázaná nebo odstraněná entita stav nemá a pravidlo si ponechává ID entity, se kterým bylo schváleno.\n\nOprava: obnovte entitu (přejmenujte ji zpět nebo ji znovu povolte). Pokud má nyní jiné ID entity nebo je nadobro pryč, otevřete kartu Sentinelu, pravidlo deaktivujte a schvalte nové pro současné entity. Toto upozornění zmizí při dalším běhu Sentinelu poté, co každé uvedené pravidlo má znovu všechny své entity nebo bylo deaktivováno."
     }
   }
 }

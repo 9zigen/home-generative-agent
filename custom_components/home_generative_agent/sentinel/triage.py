@@ -17,6 +17,23 @@ Design constraints (from sentinel_plan.md §6, §7)
     fixed word ``hvac_explained_by``, ``outdoor_temperature_C``/``_F``, and
     the bounded numbers ``deviation_pct``, ``power_w``, ``duration_min`` and
     ``threshold_min``.
+  - Only for a low-battery finding (#1085): ``battery_level_pct``, the
+    lowest triggering reading rounded down to a step of 5, and
+    ``battery_threshold_pct``, the rule's threshold. A low-battery finding
+    at or below ``SENTINEL_TRIAGE_BATTERY_FLOOR_PCT`` is not sent at all: it
+    notifies with reason_code ``triage_battery_floor`` (``triage_deferred``
+    once chat has taken the model this run).
+  - Only for a plug left on while away (#789): ``threshold_min``, the wait
+    the user set, and ``away_min``, how long everyone has been away rounded
+    down to the threshold times a power of two (never below the threshold:
+    the finding exists only once the wait is over).
+  - Only for a threshold finding (#1157): ``sensor_kind`` (a fixed word,
+    from the sensor's device class or entity ID), ``threshold_side``
+    (``above``/``below``), the rule's ``threshold`` in four significant
+    figures, the ``sensor_value`` in two, rounded away from the threshold so
+    it never reads as not crossed, and ``sensor_unit`` when it is one
+    of a fixed set of unit words. A rule compared in watts (#957) shows both
+    figures in watts.
   - **Never** included: raw entity state values, attribute strings, area
     names, or free-form evidence text.
 * Output schema: ``decision`` (``notify``|``suppress``), ``reason_code``,
@@ -51,26 +68,47 @@ triaged (``sentinel_calls_gated``).
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import time
+from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.util import dt as dt_util
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from custom_components.home_generative_agent.const import (
+    LOW_BATTERY_SENSORS_TEMPLATE,
     RECOMMENDED_SENTINEL_TRIAGE_MAX_PER_RUN,
+    SENTINEL_TRIAGE_BATTERY_FLOOR_PCT,
     SENTINEL_TRIAGE_CALL_GAP_S,
+    SENTINEL_TRIAGE_NUM_PREDICT,
+)
+from custom_components.home_generative_agent.core.discovery_guard import (
+    OUTCOME_DEFERRED,
+    OUTCOME_INVALID_OUTPUT,
+    OUTCOME_NO_MODEL,
+    OUTCOME_OK,
+    async_hide_triage_issue,
+    async_sync_triage_issue,
+    failed_call_outcome,
+    resolved_model_name,
+    triage_health,
 )
 from custom_components.home_generative_agent.core.utils import (
     SENTINEL_ADMISSION_TIMEOUT_S,
     SentinelLLMDeferredError,
     extract_final,
+    loads_model_json_object,
     run_sentinel_model_call,
     sentinel_calls_gated,
     wait_sentinel_call_gap,
+)
+from custom_components.home_generative_agent.sentinel.evidence_paths import (
+    threshold_sensor_kind,
 )
 from custom_components.home_generative_agent.sentinel.hvac_context import (
     hvac_explained_by,
@@ -82,8 +120,10 @@ from custom_components.home_generative_agent.sentinel.logging_utils import (
 from custom_components.home_generative_agent.sentinel.models import (
     enrolled_people,
     has_unknown_person,
+    occurrence_key,
 )
 from custom_components.home_generative_agent.sentinel.power_units import (
+    is_power_unit,
     watts_per_unit,
 )
 from custom_components.home_generative_agent.sentinel.redaction import (
@@ -91,6 +131,8 @@ from custom_components.home_generative_agent.sentinel.redaction import (
 )
 
 if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
+
     from custom_components.home_generative_agent.sentinel.models import AnomalyFinding
     from custom_components.home_generative_agent.snapshot.schema import (
         FullStateSnapshot,
@@ -112,10 +154,16 @@ TRIAGE_REASON_ERROR = "triage_error"
 TRIAGE_REASON_DISABLED = "triage_disabled"
 TRIAGE_REASON_DEFERRED = "triage_deferred"
 TRIAGE_REASON_CAP = "triage_cap"
+TRIAGE_REASON_BATTERY_FLOOR = "triage_battery_floor"
 
 # Reason codes of a finding the model never saw (#866).
 TRIAGE_REASONS_NOT_RUN: frozenset[str] = frozenset(
-    {TRIAGE_REASON_DISABLED, TRIAGE_REASON_DEFERRED, TRIAGE_REASON_CAP}
+    {
+        TRIAGE_REASON_DISABLED,
+        TRIAGE_REASON_DEFERRED,
+        TRIAGE_REASON_CAP,
+        TRIAGE_REASON_BATTERY_FLOOR,
+    }
 )
 # Reason codes without a model decision: the above, plus a call that timed
 # out or failed. The health sensor leaves these out of ``triage_suppress_rate``.
@@ -140,6 +188,17 @@ _ALLOWED_EVIDENCE_KEYS: frozenset[str] = frozenset(
         "power_w",
         "duration_min",
         "threshold_min",
+        # Low-battery findings only (#1085).
+        "battery_level_pct",
+        "battery_threshold_pct",
+        # Plug left on while away only (#789).
+        "away_min",
+        # Threshold findings only (#1157).
+        "sensor_kind",
+        "threshold_side",
+        "threshold",
+        "sensor_value",
+        "sensor_unit",
     }
 )
 
@@ -167,6 +226,18 @@ Rules:
   above normal (deviation_pct), unusually high (power_w), or running many
   times longer than the threshold (duration_min vs threshold_min) can still
   be a fault, and should be notified.
+- battery_level_pct is how low the lowest battery is, against the rule's
+  battery_threshold_pct. A battery far below the threshold, or nearly empty,
+  should be notified: the device may stop working soon.
+- away_min is at least how long everyone has been away, against the
+  threshold_min the user set for a smart plug they asked to be told about.
+  The wait is over: a listed plug still on in an empty home should be
+  notified.
+- A threshold finding gives the sensor_kind, the rule's threshold, its
+  threshold_side (above or below) and the sensor_value, in sensor_unit when
+  known. Judge how far past the threshold the value is and what that means
+  for this kind: a temperature below freezing can burst pipes, and should be
+  notified.
 - If you are uncertain, default to "notify".
 - Return only the JSON object. Do not explain your reasoning."""
 
@@ -180,6 +251,9 @@ Security alert to triage:
   suggested_actions_count: {suggested_actions_count}{evidence_block}
 
 Decision (JSON only):"""
+
+# What the health sensor shows of triage's record, prefixed "triage_" (#1188).
+TRIAGE_HEALTH_KEYS = ("last_outcome", "last_success", "consecutive_failures")
 
 
 @dataclass(frozen=True)
@@ -209,6 +283,9 @@ class SentinelTriageService:
         health_stats: dict[str, Any] | None = None,
         max_per_run: int = RECOMMENDED_SENTINEL_TRIAGE_MAX_PER_RUN,
         call_gap_s: float = SENTINEL_TRIAGE_CALL_GAP_S,
+        hass: HomeAssistant | None = None,
+        entry_id: str | None = None,
+        model_key: str = "",
     ) -> None:
         """Initialise with a LangChain-compatible model."""
         self._model = model
@@ -222,6 +299,19 @@ class SentinelTriageService:
         self._run_calls = 0
         self._run_skipped = 0
         self._run_deferred = False
+        # How this run's model calls ended (#1188), and the record they go to
+        # at its end: per entry, across reloads. None keeps no record.
+        self._run_outcomes: list[str] = []
+        # The model that wrote this run's last reply: a fallback, when the
+        # primary did not answer.
+        self._run_answered_by: str | None = None
+        self._hass = hass
+        self._entry_id = entry_id
+        self._health = (
+            triage_health(hass, entry_id, model_key)
+            if hass is not None and entry_id is not None
+            else None
+        )
 
     def begin_run(self) -> None:
         """
@@ -232,9 +322,60 @@ class SentinelTriageService:
         self._run_calls = 0
         self._run_skipped = 0
         self._run_deferred = False
+        self._run_outcomes = []
+        self._run_answered_by = None
         if self._health_stats is not None:
             self._health_stats["triage_calls_last_run"] = 0
             self._health_stats["triage_passed_through_last_run"] = 0
+
+    def end_run(self) -> None:
+        """
+        Record how the run's triage went, and raise or clear the issue (#1188).
+
+        The engine calls this when a run finishes. A run with a decision is
+        fine, one whose every call failed is a failure, named after its most
+        common cause; a run that asked the model nothing leaves the record be.
+        """
+        outcomes, self._run_outcomes = self._run_outcomes, []
+        if self._health is None or self._hass is None or self._entry_id is None:
+            return
+        if not outcomes:
+            return
+        if OUTCOME_OK in outcomes:
+            self._health.note_success(dt_util.utcnow().isoformat())
+        else:
+            counts = Counter(outcomes)
+            latest = outcomes[-1]
+            outcome = max(counts, key=lambda o: (counts[o], o == latest))
+            self._health.note_failure(
+                outcome, self._run_answered_by or resolved_model_name(self._model)
+            )
+        async_sync_triage_issue(self._hass, self._entry_id, self._health)
+
+    def hide_issue(self) -> None:
+        """Take the notice down while triage is not running (#1195)."""
+        if self._hass is None or self._entry_id is None:
+            return
+        async_hide_triage_issue(self._hass, self._entry_id)
+
+    def health(self) -> dict[str, Any]:
+        """Return how triage's runs have been ending, for the health sensor."""
+        if self._health is None:
+            return dict.fromkeys(TRIAGE_HEALTH_KEYS)
+        return {
+            "last_outcome": self._health.last_outcome,
+            "last_success": self._health.last_success,
+            "consecutive_failures": self._health.failures,
+        }
+
+    def _noted(self, decision: TriageDecision) -> TriageDecision:
+        """Record a parsed reply: a decision, or one triage could not use."""
+        self._run_outcomes.append(
+            OUTCOME_INVALID_OUTPUT
+            if decision.reason_code == TRIAGE_REASON_ERROR
+            else OUTCOME_OK
+        )
+        return decision
 
     def _pass_through(self, reason_code: str, summary: str) -> TriageDecision:
         """Return the decision of a finding this run did not send to the model."""
@@ -248,6 +389,49 @@ class SentinelTriageService:
             summary=summary,
         )
 
+    def _not_sent(self, finding: AnomalyFinding) -> TriageDecision | None:
+        """Return the decision on a finding never sent to the model, or None."""
+        if self._model is None:
+            return TriageDecision(
+                decision=TRIAGE_NOTIFY,
+                reason_code=TRIAGE_REASON_DISABLED,
+                triage_confidence=None,
+                summary="Triage disabled.",
+            )
+        if self._run_deferred:
+            # Chat took the model earlier this run; do not start a call its
+            # next turn would cancel (#866). A floor battery passes through
+            # too: it is still notified, and gets no explanation call.
+            return self._pass_through(
+                TRIAGE_REASON_DEFERRED, "Triage deferred; chat was active this run."
+            )
+        if battery_at_floor(finding):
+            # A nearly empty battery is never suppressed by the model (#1085):
+            # no model call, no slot of the run's limit, not a pass-through.
+            return TriageDecision(
+                decision=TRIAGE_NOTIFY,
+                reason_code=TRIAGE_REASON_BATTERY_FLOOR,
+                triage_confidence=None,
+                summary="Battery at or below the floor; not triaged.",
+            )
+        if getattr(self._model, "is_null_model", False) is True:
+            # The placeholder setup puts in for a provider that did not answer
+            # then: its reply would read as unusable output (#1188). Notified,
+            # and not a pass-through: no slot of the run's limit was used.
+            self._log_limiter.warning(
+                "null_model",
+                "Triage skipped: the model's provider was unavailable when "
+                "Home Generative Agent loaded; failing open to notify.",
+            )
+            self._run_outcomes.append(OUTCOME_NO_MODEL)
+            return TriageDecision(
+                decision=TRIAGE_NOTIFY,
+                reason_code=TRIAGE_REASON_ERROR,
+                triage_confidence=None,
+                summary="Triage has no model; defaulting to notify.",
+            )
+        return None
+
     async def triage(
         self,
         finding: AnomalyFinding,
@@ -259,19 +443,8 @@ class SentinelTriageService:
         Returns a ``TriageDecision``.  Fails-open on timeout or any
         exception: the caller treats an ``error`` decision as ``notify``.
         """
-        if self._model is None:
-            return TriageDecision(
-                decision=TRIAGE_NOTIFY,
-                reason_code=TRIAGE_REASON_DISABLED,
-                triage_confidence=None,
-                summary="Triage disabled.",
-            )
-        if self._run_deferred:
-            # Chat took the model earlier this run; do not start a call its
-            # next turn would cancel (#866).
-            return self._pass_through(
-                TRIAGE_REASON_DEFERRED, "Triage deferred; chat was active this run."
-            )
+        if (not_sent := self._not_sent(finding)) is not None:
+            return not_sent
         if not sentinel_calls_gated(self._deployment):
             # No GPU shared with chat: no limit, no gap (#866).
             self._run_calls += 1
@@ -309,6 +482,7 @@ class SentinelTriageService:
                 if self._health_stats is not None:
                     self._health_stats["triage_calls_last_run"] = self._run_calls
             self._run_deferred = True
+            self._run_outcomes.append(OUTCOME_DEFERRED)
             return self._pass_through(
                 TRIAGE_REASON_DEFERRED, "Triage deferred; chat was active."
             )
@@ -335,6 +509,7 @@ class SentinelTriageService:
                 admission_timeout_s=SENTINEL_ADMISSION_TIMEOUT_S,
                 call_timeout_s=float(self._timeout_seconds),
                 health_stats=self._health_stats,
+                output_limit=SENTINEL_TRIAGE_NUM_PREDICT,
             )
             elapsed_ms = int((time.monotonic() - start) * 1000)
             self._log_limiter.recovered(
@@ -347,12 +522,17 @@ class SentinelTriageService:
             # into _run_loop -- none of which catch -- ending the engine task.
             # SentinelEngine.start() then refuses to replace a non-None task,
             # so Sentinel stayed dead until the config entry was reloaded.
-            return _parse_response(result, elapsed_ms)
+            metadata = getattr(result, "response_metadata", None)
+            if isinstance(metadata, Mapping):
+                name = metadata.get("model") or metadata.get("model_name")
+                self._run_answered_by = str(name) if name else None
+            return self._noted(_parse_response(result, elapsed_ms))
         except SentinelLLMDeferredError:
             # triage() turns this into a pass-through and stops the run's
             # triage (#866); the fail-open handler below must not eat it.
             raise
-        except TimeoutError:
+        except TimeoutError as err:
+            self._run_outcomes.append(failed_call_outcome(err))
             elapsed_ms = int((time.monotonic() - start) * 1000)
             self._log_limiter.warning(
                 "llm_call",
@@ -370,6 +550,7 @@ class SentinelTriageService:
             # as ollama.ResponseError (un-pulled model) or httpx transport
             # failures do not subclass the families above, and an escaped
             # error here would abort finding processing (issue #465).
+            self._run_outcomes.append(failed_call_outcome(err))
             self._log_limiter.warning(
                 "llm_call",
                 "Triage LLM call failed: %s; failing open to notify.",
@@ -393,6 +574,17 @@ _MAGNITUDE_KEYS = ("deviation_pct", "power_w", "duration_min", "threshold_min")
 _MAGNITUDE_MAX = 100_000
 
 
+def _finite_number(value: Any) -> float | None:
+    """Return *value* as a finite float, or None for anything else."""
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    ):
+        return float(value)
+    return None
+
+
 def _power_magnitude(evidence: dict[str, Any]) -> list[str]:
     """Return how big a power finding is, as allowlisted ``key: number`` lines."""
     figures = dict(evidence)
@@ -410,14 +602,201 @@ def _power_magnitude(evidence: dict[str, Any]) -> list[str]:
             figures["power_w"] = current * factor
     lines: list[str] = []
     for key in _MAGNITUDE_KEYS:
-        value = figures.get(key)
-        if (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(value)
-        ):
+        value = _finite_number(figures.get(key))
+        if value is not None:
             bounded = max(-_MAGNITUDE_MAX, min(_MAGNITUDE_MAX, value))
             lines.append(f"{key}: {bounded:.0f}")
+    return lines
+
+
+# A low-battery finding's level goes in steps (#1085): the triage answer is
+# remembered for the exact prompt, so a reading 1% lower must not be a new
+# question, while one a few steps lower must be.
+_BATTERY_LEVEL_STEP = 5
+
+
+def _lowest_battery_reading(finding: AnomalyFinding) -> float | None:
+    """
+    Return a low-battery finding's lowest triggering reading, or None.
+
+    A rule's finding is typed by its own rule id; the template it was
+    approved from is in its evidence, as the notifier reads it.
+    """
+    evidence = finding.evidence or {}
+    if evidence.get("template_id") != LOW_BATTERY_SENSORS_TEMPLATE:
+        return None
+    levels = evidence.get("sensor_levels")
+    if not isinstance(levels, dict):
+        return None
+    triggering = set(finding.triggering_entities)
+    readings = [
+        number
+        for sensor_id, value in levels.items()
+        if sensor_id in triggering and (number := _finite_number(value)) is not None
+    ]
+    return min(readings) if readings else None
+
+
+def battery_at_floor(finding: AnomalyFinding) -> bool:
+    """
+    Return True for a low-battery finding at or below the floor (#1085).
+
+    Such a finding is never suppressed by the model. The engine also skips its
+    remembered triage answers: the prompt rounds the level down to a step, so
+    a battery at the floor can match an answer given just above it.
+    """
+    lowest = _lowest_battery_reading(finding)
+    return lowest is not None and lowest <= SENTINEL_TRIAGE_BATTERY_FLOOR_PCT
+
+
+def _battery_level(finding: AnomalyFinding) -> list[str]:
+    """Return a low-battery finding's level and threshold as allowlisted lines."""
+    evidence = finding.evidence or {}
+    if evidence.get("template_id") != LOW_BATTERY_SENSORS_TEMPLATE:
+        return []
+    lines: list[str] = []
+    lowest = _lowest_battery_reading(finding)
+    if lowest is not None:
+        bounded_level = max(0.0, min(100.0, lowest))
+        stepped = int(bounded_level // _BATTERY_LEVEL_STEP) * _BATTERY_LEVEL_STEP
+        lines.append(f"battery_level_pct: {stepped}")
+    threshold = _finite_number(evidence.get("threshold"))
+    if threshold is not None:
+        bounded = max(0.0, min(100.0, threshold))
+        lines.append(f"battery_threshold_pct: {bounded:.0f}")
+    return lines
+
+
+# How long a home has been empty goes in doubling steps from the wait (#789):
+# the triage answer is remembered for the exact prompt, and the time away grows
+# every run, so a fixed step would ask the model again at almost every poll.
+# A week: past that the figure says nothing more.
+_AWAY_MIN_MAX = 7 * 24 * 60
+
+
+def _plug_away_time(finding: AnomalyFinding) -> list[str]:
+    """Return a plug finding's time away and wait as allowlisted lines."""
+    if finding.type != "plug_on_while_away":
+        return []
+    evidence = finding.evidence or {}
+    threshold = _finite_number(evidence.get("threshold_min"))
+    if threshold is None:
+        return []
+    wait = int(max(1.0, min(float(_AWAY_MIN_MAX), threshold)))
+    lines: list[str] = []
+    away = _finite_number(evidence.get("away_min"))
+    if away is not None:
+        # The wait, doubled while the time away still covers it: 10, 20, 40...
+        shown = wait
+        while shown * 2 <= min(away, _AWAY_MIN_MAX):
+            shown *= 2
+        lines.append(f"away_min: {shown}")
+    lines.append(f"threshold_min: {wait}")
+    return lines
+
+
+# A threshold finding's figures (#1157). The triage answer is remembered for
+# the exact prompt, so the reading, which moves every poll, goes in two
+# significant figures; the threshold is fixed and keeps four.
+_READING_SIG_FIGS = 2
+_THRESHOLD_SIG_FIGS = 4
+_THRESHOLD_FIGURE_MAX = 1_000_000
+# Units a threshold finding may name, each as a fixed word. Any other unit is
+# left out, never passed through as text.
+_THRESHOLD_UNIT_WORDS: Mapping[str, str] = {
+    "°C": "C",
+    "°F": "F",
+    "K": "K",
+    "%": "pct",
+    "W": "W",
+    "kW": "kW",
+    "hPa": "hPa",
+    "mbar": "mbar",
+    "inHg": "inHg",
+    "kPa": "kPa",
+    "psi": "psi",
+    "ppm": "ppm",
+    # Home Assistant writes the Greek mu (U+03BC); the micro sign (U+00B5)
+    # is kept for sensors that use it.
+    "\u03bcg/m\u00b3": "ug_m3",
+    "\u00b5g/m\u00b3": "ug_m3",
+    "mg/m\u00b3": "mg_m3",
+    "Pa": "Pa",
+    "bar": "bar",
+    "mmHg": "mmHg",
+    "lx": "lx",
+}
+
+
+def _significant(value: float, figures: int, rounding: str = ROUND_HALF_EVEN) -> str:
+    """
+    Return *value* bounded and rounded to *figures* significant figures.
+
+    ``rounding`` is a ``decimal`` rounding mode. Decimal, not float: a float
+    floor of 0.3 in steps of 0.1 gives 0.2.
+    """
+    bounded = max(-_THRESHOLD_FIGURE_MAX, min(_THRESHOLD_FIGURE_MAX, value))
+    if bounded == 0:
+        return "0"
+    exact = Decimal(repr(bounded))
+    step = Decimal(1).scaleb(exact.adjusted() - figures + 1)
+    return f"{float(exact.quantize(step, rounding=rounding)) + 0.0:g}"
+
+
+def _threshold_reading(
+    finding: AnomalyFinding, snapshot: FullStateSnapshot
+) -> list[str]:
+    """Return a threshold finding's kind, side and figures as allowlisted lines."""
+    evidence = finding.evidence or {}
+    if evidence.get("template_id") != "sensor_threshold_condition":
+        return []
+    value = _finite_number(evidence.get("sensor_value"))
+    threshold = _finite_number(evidence.get("threshold"))
+    if value is None or threshold is None:
+        return []
+    sensor_id = str(evidence.get("sensor_entity_id") or "")
+    attributes: Mapping[str, Any] = next(
+        (
+            entity.get("attributes") or {}
+            for entity in snapshot.get("entities", [])
+            if entity.get("entity_id") == sensor_id
+        ),
+        {},
+    )
+    unit = attributes.get("unit_of_measurement")
+    threshold_unit = evidence.get("threshold_unit")
+    if isinstance(threshold_unit, str) and threshold_unit:
+        # The rule compared in watts (#957): show both figures in watts.
+        sensor_unit = evidence.get("sensor_unit")
+        threshold_factor = watts_per_unit(threshold_unit)
+        sensor_factor = (
+            watts_per_unit(sensor_unit) if is_power_unit(sensor_unit) else None
+        )
+        if threshold_factor is not None and sensor_factor is not None:
+            value *= sensor_factor
+            threshold *= threshold_factor
+            unit = "W"
+    lines: list[str] = []
+    kind = threshold_sensor_kind(sensor_id, attributes.get("device_class"))
+    if kind is not None:
+        lines.append(f"sensor_kind: {kind}")
+    side = "below" if evidence.get("below") is True else "above"
+    lines.append(f"threshold_side: {side}")
+    # The threshold is rounded the other way, toward the side that does not
+    # fire, so the two figures never print equal: 1000.5 and 1000.4 below it
+    # would both read 1000.
+    toward_quiet = ROUND_CEILING if side == "below" else ROUND_FLOOR
+    lines.append(
+        f"threshold: {_significant(threshold, _THRESHOLD_SIG_FIGS, toward_quiet)}"
+    )
+    # The reading is rounded away from the threshold, never toward it: it is
+    # past the threshold or there is no finding, and 31.6 under a 32 freeze
+    # limit shown as 32 reads as not crossed, which invites a suppress that
+    # the memo then keeps (review of #1157).
+    toward_past = ROUND_FLOOR if side == "below" else ROUND_CEILING
+    lines.append(f"sensor_value: {_significant(value, _READING_SIG_FIGS, toward_past)}")
+    if isinstance(unit, str) and unit in _THRESHOLD_UNIT_WORDS:
+        lines.append(f"sensor_unit: {_THRESHOLD_UNIT_WORDS[unit]}")
     return lines
 
 
@@ -431,7 +810,9 @@ def triage_memo_key(
     things the model weighs (severity, a power draw's size, a stranger label),
     and the prompt names no device. A new prompt field is covered as it lands.
     """
-    return finding.anomaly_id, _build_prompt(finding, snapshot)
+    # A new event of the same anomaly (a plug switched on again) is judged
+    # afresh: the prompt does not show it (#789).
+    return occurrence_key(finding), _build_prompt(finding, snapshot)
 
 
 def _build_prompt(
@@ -486,6 +867,16 @@ def _build_prompt(
             evidence_items.append(f"outdoor_temperature_{unit}: {reading[0]}")
         evidence_items.extend(_power_magnitude(raw_evidence))
 
+    # How low a low battery is (#1085): numbers only, never sensor names.
+    evidence_items.extend(_battery_level(finding))
+
+    # How long a plug has been left on in an empty home (#789): numbers only.
+    evidence_items.extend(_plug_away_time(finding))
+
+    # How far past its threshold a sensor is (#1157): a fixed kind word, the
+    # side, numbers and a fixed unit word, never sensor names.
+    evidence_items.extend(_threshold_reading(finding, snapshot))
+
     evidence_block = ""
     if evidence_items:
         evidence_block = "\n  evidence:\n    " + "\n    ".join(evidence_items)
@@ -518,36 +909,19 @@ def _parse_response(result: Any, elapsed_ms: int) -> TriageDecision:  # noqa: AR
     # extract_final drops reasoning, a bare </think> included (#1017).
     content = extract_final(getattr(result, "content", None) or "")
 
-    # Strip markdown fences if the model wrapped the JSON.
-    if content.startswith("```"):
-        content = content.split("```")[1].lstrip("json").strip()
-
     try:
-        parsed = json.loads(content)
-    except (json.JSONDecodeError, ValueError):
+        # The reply must be one JSON object, bare or in one fence (#1114).
+        # Text around it fails open: an example "suppress" in the prose must
+        # never be read as the verdict. Only an object is returned: `[]`,
+        # `null` or a bare `"notify"` raise ValueError here instead of
+        # reaching .get() below, whose AttributeError once escaped triage()'s
+        # fail-open block and killed the Sentinel run loop.
+        parsed = loads_model_json_object(content)
+    except ValueError:
         _PARSE_LOG_LIMITER.warning(
             "non_json",
-            "Triage LLM returned non-JSON response (%d chars); failing open.",
+            "Triage LLM reply was not a single JSON object (%d chars); failing open.",
             len(content),
-        )
-        return TriageDecision(
-            decision=TRIAGE_NOTIFY,
-            reason_code=TRIAGE_REASON_ERROR,
-            triage_confidence=None,
-            summary="Could not parse triage response.",
-        )
-
-    # `[]`, `null` and a bare `"notify"` are all valid JSON that json.loads
-    # accepts, so the decode above does not guarantee a mapping. Calling .get()
-    # on the result raised AttributeError, which is neither JSONDecodeError nor
-    # ValueError and so escaped both this handler and triage()'s fail-open
-    # block -- killing the Sentinel run loop for the rest of the process (see
-    # the module docstring's fail-open contract).
-    if not isinstance(parsed, dict):
-        _PARSE_LOG_LIMITER.warning(
-            "non_json",
-            "Triage LLM returned JSON %s rather than an object; failing open.",
-            type(parsed).__name__,
         )
         return TriageDecision(
             decision=TRIAGE_NOTIFY,

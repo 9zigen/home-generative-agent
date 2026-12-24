@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 from homeassistant.util import dt as dt_util
 
 from custom_components.home_generative_agent.const import (
+    LOW_BATTERY_SENSORS_TEMPLATE,
     RECOMMENDED_SENTINEL_BASELINE_DOW_MIN_SAMPLES,
     RECOMMENDED_SENTINEL_BASELINE_DRIFT_THRESHOLD_PCT,
     SENTINEL_OCCUPANCY_ARMED_STATES,
@@ -25,7 +26,12 @@ from .models import (
     hashable_evidence,
     unknown_person_sighting_is_actionable,
 )
-from .proposal_templates import SUPPORTED_TEMPLATES
+from .power_units import is_power_unit, watts_per_unit
+from .proposal_templates import (
+    ALARM_AWAY_ARMED_STATES,
+    SUPPORTED_TEMPLATES,
+    alarm_mismatch_suggested_actions,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -49,6 +55,8 @@ _UNRESOLVED_IDS_SHOWN = 10
 # a new id at every 1% it lost, and whenever another listed sensor changed its
 # reading or dropped off the network, so the pending prompt never held.
 _LOW_BATTERY_UNHASHED_EVIDENCE = frozenset({"sensor_states", "sensor_levels"})
+# Shown in place of a skipped phone's stale level in a low-battery alert.
+_CHARGING_STATE = "charging"
 # States a low-battery rule waits out: the sensor may read again (#1064).
 _LOW_BATTERY_TRANSIENT_STATES = frozenset({"unavailable", "unknown"})
 # How long a listed battery sensor may stay unavailable or unknown before the
@@ -76,7 +84,7 @@ class RuleSensorLogs:
     """
     The engine's record of rules it has logged as unable to check a sensor.
 
-    *unresolved* holds rules that list a sensor with no state (#960),
+    *unresolved* holds rules that name an entity with no state (#960, #1224),
     *unreadable* low-battery rules with a sensor they cannot read (#1082).
     Pass them to evaluate_dynamic_rules as unresolved_log and unreadable_log.
     """
@@ -136,8 +144,8 @@ def evaluate_dynamic_rules(  # noqa: PLR0913
     """
     Evaluate generated rules deterministically.
 
-    *unresolved_log* is the caller's record of rules that list a sensor with
-    no state, ``{rule_id: missing sensor IDs}``. The Sentinel engine passes
+    *unresolved_log* is the caller's record of rules that name an entity
+    with no state, ``{rule_id: missing entity IDs}``. The Sentinel engine passes
     its own, and each such rule is then logged once while it stays that way
     (#960). Without it nothing is logged or recorded, which is what a preview
     of a rule that is not active yet needs.
@@ -174,7 +182,7 @@ def evaluate_dynamic_rules(  # noqa: PLR0913
         "alarm_disarmed_open_entry": lambda rule: _eval_alarm_disarmed_open_entry(
             snapshot, rule, entity_map
         ),
-        "low_battery_sensors": lambda rule: _eval_low_battery_sensors(
+        LOW_BATTERY_SENSORS_TEMPLATE: lambda rule: _eval_low_battery_sensors(
             rule, entity_map, run_unresolved, run_unreadable, now
         ),
         "motion_detected_at_night_while_alarm_disarmed": (
@@ -321,6 +329,7 @@ def evaluate_dynamic_rules(  # noqa: PLR0913
         evaluator = template_evaluators.get(template_id)
         if evaluator is None:
             continue
+        _note_missing_entities(rule, template_id, entity_map, run_unresolved)
         findings.extend(evaluator(rule))
     if unresolved_log is not None:
         _report_unresolved_sensors(unresolved_log, run_unresolved)
@@ -331,9 +340,8 @@ def evaluate_dynamic_rules(  # noqa: PLR0913
     # reverted (issue #518 verification round 5): the evaluator runs before
     # snooze/exclusion/pending-prompt suppression, so dropping the day
     # finding while the night rule is snoozed silently loses the alert
-    # entirely. Dispatch-level dedup is tracked in TODOS.md; until then the
-    # docs advise replacing the night rule when approving the day-agnostic
-    # sibling over the same sensors.
+    # entirely. Both are returned; the correlator groups findings that share
+    # a triggering entity, so they go out as one alert (#963).
     return findings
 
 
@@ -382,7 +390,7 @@ def _eval_alarm_disarmed_open_entry(
 
 
 def _eval_motion_while_alarm_disarmed_and_home_present(
-    _snapshot: FullStateSnapshot,
+    snapshot: FullStateSnapshot,
     rule: dict[str, Any],
     entity_map: Mapping[str, SnapshotEntity],
 ) -> list[AnomalyFinding]:
@@ -411,7 +419,13 @@ def _eval_motion_while_alarm_disarmed_and_home_present(
     if any(motion.get("state") != "on" for motion in motion_entities):
         return []
 
-    if any(home_entity.get("state") != "home" for home_entity in home_entities):
+    # A person in a zone inside the home zone is home (#1140).
+    people_home = set(snapshot["derived"].get("people_home") or ())
+    if any(
+        home_entity.get("state") != "home"
+        and home_entity.get("entity_id") not in people_home
+        for home_entity in home_entities
+    ):
         return []
 
     evidence = {
@@ -846,9 +860,12 @@ def _eval_low_battery_sensors(
             unreadable.unreadable.setdefault((rule_id, kind), set()).add(sensor_id)
     unreadable.readable[rule_id] = set(readings)
 
-    triggering_ids = [
-        sensor_id for sensor_id, value in readings.items() if value <= threshold
-    ]
+    by_id = dict(zip(resolved_ids, entities, strict=True))
+    low_ids = [sensor_id for sensor_id, value in readings.items() if value <= threshold]
+    charging = {
+        sensor_id for sensor_id in low_ids if _charging_device(by_id[sensor_id])
+    }
+    triggering_ids = [sensor_id for sensor_id in low_ids if sensor_id not in charging]
     if not triggering_ids:
         return []
 
@@ -856,8 +873,12 @@ def _eval_low_battery_sensors(
         "rule_id": rule.get("rule_id"),
         "template_id": rule.get("template_id"),
         "sensor_entity_ids": resolved_ids,
-        "sensor_states": states,
-        "sensor_levels": readings,
+        # A charging phone's stale level stays out of what the explanation
+        # reads, so another sensor's alert does not call the phone low.
+        "sensor_states": {
+            k: _CHARGING_STATE if k in charging else v for k, v in states.items()
+        },
+        "sensor_levels": {k: v for k, v in readings.items() if k not in charging},
         "threshold": threshold,
     }
     return [
@@ -865,6 +886,23 @@ def _eval_low_battery_sensors(
             rule, triggering_ids, evidence, unhashed=_LOW_BATTERY_UNHASHED_EVIDENCE
         )
     ]
+
+
+def _charging_device(entity: SnapshotEntity) -> bool:
+    """
+    Return True for a battery sensor on a device that reports it is charging.
+
+    A phone's app sends a new level only now and then, so the last one can sit
+    well below the charge the phone has gained since it was plugged in: a
+    35% reading 20 minutes into charging alerted at 67%. A phone whose app
+    says it is charging or full is not low (the low-battery rules skip it).
+    """
+    if not entity.get("device_charging"):
+        return False
+    LOGGER.debug(
+        "Skipping %s: its device reports it is charging.", entity.get("entity_id")
+    )
+    return True
 
 
 def _battery_reading(state: Any) -> float | None:
@@ -1010,11 +1048,95 @@ def _resolve_listed_sensors(
     return None
 
 
+# The params that name the entities a rule reads, per template (#1224). The
+# sensor-list templates are not here: _resolve_listed_sensors notes theirs,
+# with its own reading of an ID that has no domain. Templates that name no
+# entity (any open window, any camera, the network ones) have nothing to lose.
+_ENTRY_PARAMS = ("entry_entity_ids",)
+_MOTION_PARAMS = ("motion_entity_ids",)
+_RULE_ENTITY_PARAMS: dict[str, tuple[str, ...]] = {
+    "alarm_disarmed_open_entry": ("alarm_entity_id", "entry_entity_ids"),
+    "motion_detected_at_night_while_alarm_disarmed": (
+        "alarm_entity_id",
+        "motion_entity_ids",
+        "required_entity_ids",
+    ),
+    "motion_detected_at_night_while_away": _MOTION_PARAMS,
+    "motion_detected_while_away": _MOTION_PARAMS,
+    "motion_while_alarm_disarmed_and_home_present": (
+        "alarm_entity_id",
+        "motion_entity_ids",
+        "home_entity_ids",
+    ),
+    "open_entry_when_home": _ENTRY_PARAMS,
+    "open_entry_while_away": _ENTRY_PARAMS,
+    "open_entry_at_night": _ENTRY_PARAMS,
+    "open_entry_at_night_when_home": _ENTRY_PARAMS,
+    "open_entry_at_night_while_away": _ENTRY_PARAMS,
+    "unlocked_lock_when_home": ("lock_entity_id",),
+    "unlocked_lock_while_away": ("lock_entity_id",),
+    "motion_without_camera_activity": ("motion_entity_ids", "camera_entity_id"),
+    "unknown_person_camera_no_home": ("camera_entity_id",),
+    "unknown_person_camera_when_home": ("camera_entity_id",),
+    "baseline_deviation": ("entity_id",),
+    "time_of_day_anomaly": ("entity_id",),
+    "alarm_state_mismatch": ("alarm_entity_id",),
+    "entity_state_duration": ("entity_id",),
+    "sensor_threshold_condition": ("sensor_entity_id",),
+    "entity_staleness": ("entity_id",),
+    "multiple_entries_open_count": _ENTRY_PARAMS,
+}
+
+
+def _note_missing_entities(
+    rule: dict[str, Any],
+    template_id: str,
+    entity_map: Mapping[str, SnapshotEntity],
+    unresolved: dict[str, set[str]],
+) -> None:
+    """
+    Note the entities a rule names that Home Assistant has no state for.
+
+    The evaluators look an entity up and return nothing, or skip it, when it
+    is not in the snapshot, so a rule whose lock, sensor or camera was
+    renamed, re-paired, disabled or removed after approval went quiet with
+    nothing said (#1224). This runs beside the evaluator, not in it: a rule
+    that only applies at night or while away is then reported at any hour,
+    and the hour the Repairs notice waits is not restarted each morning.
+
+    The snapshot holds every entity with a state, cameras included, so one
+    lookup serves every kind.
+    """
+    param_names = _RULE_ENTITY_PARAMS.get(template_id)
+    if param_names is None:
+        return
+    params = _rule_params(rule)
+    missing: set[str] = set()
+    for name in param_names:
+        value = params.get(name)
+        if (
+            name == "camera_entity_id"
+            and not isinstance(value, str)
+            and params.get("camera_selector") == "any"
+        ):
+            # _iter_target_cameras reads this as a rule for any camera.
+            continue
+        for entity_id in value if isinstance(value, list) else [value]:
+            if entity_id is None or entity_id == "":
+                continue
+            # An ID that is not text (an old or hand-edited store) matches
+            # nothing and is reported as it is stored.
+            if not isinstance(entity_id, str) or entity_id not in entity_map:
+                missing.add(str(entity_id))
+    if missing:
+        unresolved.setdefault(str(rule.get("rule_id")), set()).update(missing)
+
+
 def _report_unresolved_sensors(
     logged: dict[str, tuple[str, ...]], run_unresolved: dict[str, set[str]]
 ) -> None:
     """
-    Log each rule that lists a sensor with no state, once while that lasts.
+    Log each rule that names an entity with no state, once while that lasts.
 
     *logged* is replaced by this run's result, so a rule that resolved, was
     deactivated or was removed is forgotten and is reported again if it
@@ -1033,12 +1155,14 @@ def _report_unresolved_sensors(
         if len(missing) > _UNRESOLVED_IDS_SHOWN:
             shown += f" and {len(missing) - _UNRESOLVED_IDS_SHOWN} more"
         LOGGER.warning(
-            "Sentinel rule %r cannot fire: Home Assistant has no state for "
-            "%s. The rule stays inactive until every sensor it lists has a "
-            "state again (a renamed, re-paired, disabled or removed entity "
-            "has none). Restore the entity, or deactivate the rule in the "
-            "Sentinel card and approve a new one for the current sensors "
-            "(#960).",
+            "Sentinel rule %r names an entity Home Assistant has no state "
+            "for: %s. Most rules need every entity they name and cannot fire "
+            "until each has a state again; a rule for open doors or windows, "
+            "or for motion while everyone is away, goes on watching only its "
+            "other sensors (a renamed, re-paired, disabled or removed entity "
+            "has no state). Restore "
+            "the entity, or deactivate the rule in the Sentinel card and "
+            "approve a new one for the current entities (#960, #1224).",
             rule_id[:_UNRESOLVED_ID_MAX_CHARS],
             shown,
         )
@@ -1184,8 +1308,12 @@ def _eval_alarm_state_mismatch(
     if not alarm_id or not alarm_state or not expected_presence:
         return []
     # armed_home / armed_night are designed for occupancy — never anomalous when
-    # expected_presence is "home", since that is their intended operating condition.
-    if alarm_state in SENTINEL_OCCUPANCY_ARMED_STATES and expected_presence == "home":
+    # expected_presence is "home", since that is their intended operating
+    # condition. Away modes are made for an empty home, so the same holds for
+    # them with "away": a rule approved before #1251 alerted on that pairing.
+    if (
+        alarm_state in SENTINEL_OCCUPANCY_ARMED_STATES and expected_presence == "home"
+    ) or (alarm_state in ALARM_AWAY_ARMED_STATES and expected_presence == "away"):
         return []
     anyone_home = snapshot["derived"]["anyone_home"]
     if expected_presence == "away" and anyone_home:
@@ -1202,6 +1330,14 @@ def _eval_alarm_state_mismatch(
         "alarm_state": alarm.get("state"),
         "expected_presence": expected_presence,
         "anyone_home": anyone_home,
+    }
+    # The stored action is ignored: rules approved before #1251 all say
+    # alarm_disarm, whatever the mismatch.
+    rule = {
+        **rule,
+        "suggested_actions": alarm_mismatch_suggested_actions(
+            alarm_state, expected_presence
+        ),
     }
     return [_build_finding(rule, [alarm_id], evidence)]
 
@@ -1279,6 +1415,9 @@ def _eval_sensor_threshold_condition(  # noqa: PLR0911
     require_night = bool(params.get("require_night", False))
     require_away = bool(params.get("require_away", False))
     require_home = bool(params.get("require_home", False))
+    # Only a stored True is the low side: every rule from before #958 has
+    # no such param and stays a high-side rule.
+    below = params.get("below") is True
     if not sensor_id:
         return []
     if require_night and not snapshot["derived"]["is_night"]:
@@ -1292,7 +1431,29 @@ def _eval_sensor_threshold_condition(  # noqa: PLR0911
     if not sensor:
         return []
     value = _coerce_optional_float(sensor.get("state"))
-    if value is None or value <= threshold:
+    if value is None or not math.isfinite(value):
+        return []
+    # A threshold with a power unit is compared in watts (#957): "above 100
+    # W" on a sensor reporting kW never fired. A sensor with no unit, or
+    # with one that is not a power unit (VA, say), is compared as it was,
+    # number against number: guessing watts for it could silence the rule.
+    threshold_unit = params.get("threshold_unit")
+    sensor_unit = (sensor.get("attributes") or {}).get("unit_of_measurement")
+    reading, limit, converted = value, threshold, False
+    if isinstance(threshold_unit, str) and threshold_unit:
+        threshold_factor = watts_per_unit(threshold_unit)
+        sensor_factor = (
+            watts_per_unit(sensor_unit) if is_power_unit(sensor_unit) else None
+        )
+        if threshold_factor is not None and sensor_factor is not None:
+            reading = value * sensor_factor
+            limit = threshold * threshold_factor
+            converted = True
+    if reading >= limit if below else reading <= limit:
+        return []
+    if converted and math.isclose(reading, limit, rel_tol=1e-9):
+        # Equal but for the rounding of the conversion: 2.007 kW is not
+        # over 2007 W.
         return []
     evidence = {
         "rule_id": rule.get("rule_id"),
@@ -1300,6 +1461,15 @@ def _eval_sensor_threshold_condition(  # noqa: PLR0911
         "sensor_entity_id": sensor_id,
         "sensor_value": value,
         "threshold": threshold,
+        # Only when the units were used, so other findings keep their id.
+        **(
+            {"threshold_unit": threshold_unit, "sensor_unit": sensor_unit}
+            if converted
+            else {}
+        ),
+        # Only on a low-side finding: a high-side finding keeps the evidence,
+        # and so the alert id, it had before #958.
+        **({"below": True} if below else {}),
         "require_night": require_night,
         "require_away": require_away,
         "require_home": require_home,

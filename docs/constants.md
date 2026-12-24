@@ -30,8 +30,8 @@ This document covers the named constants that affect integration behaviour, orga
 | Constant | Default | Purpose |
 |---|---|---|
 | `RECOMMENDED_CHAT_MODEL_PROVIDER` | `ollama` | Default provider for conversation |
-| `RECOMMENDED_OLLAMA_CHAT_MODEL` | `gpt-oss` | Ollama chat model |
-| `RECOMMENDED_OPENAI_CHAT_MODEL` | `gpt-5` | OpenAI chat model |
+| `RECOMMENDED_OLLAMA_CHAT_MODEL` | `qwen3.8` | Ollama chat model |
+| `RECOMMENDED_OPENAI_CHAT_MODEL` | `gpt-6.1-terra` | OpenAI chat model |
 | `RECOMMENDED_GEMINI_CHAT_MODEL` | `gemini-3.5-flash-lite` | Gemini chat model |
 | `RECOMMENDED_ANTHROPIC_CHAT_MODEL` | `claude-sonnet-4-6` | Anthropic chat model |
 | `RECOMMENDED_OPENAI_COMPATIBLE_CHAT_MODEL` | `gpt-4o` | OpenAI-compatible chat model |
@@ -44,7 +44,8 @@ This document covers the named constants that affect integration behaviour, orga
 | Constant | File | Value | Purpose |
 |---|---|---|---|
 | `CHAT_MODEL_TOP_P` | `const.py` | `1.0` | Top P for chat when the feature's **Top P** is empty, on OpenAI, Gemini and Ollama. An OpenAI-compatible server then gets none and keeps the model's own value |
-| `GEMINI_3_RECOMMENDED_TEMPERATURE` | `const.py` | `1.0` | Temperature bound to Gemini 3-family models (all features) when the feature temperature is still the recommended default; `top_p` is left unset in that case. An explicitly customized temperature is honored, with a logged warning |
+| `GEMINI_3_RECOMMENDED_TEMPERATURE` | `const.py` | `1.0` | Temperature bound to Gemini 3-family models (all features) when the feature temperature is still the recommended default; `top_p` is left unset in that case. An explicitly customized temperature is honored, with a logged warning. A deprecated ID in `GEMINI_AUTO_ROUTED_MODELS` counts as the model Google serves for it |
+| `GEMINI_AUTO_ROUTED_MODELS` | `const.py` | `gemini-2.5-pro` → `gemini-3.8-flash`, `gemini-2.5-flash` → `gemini-3.5-flash-lite`, `gemini-3.7-flash` → `gemini-3.8-flash`, `gemini-3.5-flash` → `gemini-3.6-flash` | Deprecated Gemini IDs Google answers with another model. A feature saved with one sends the served model's name and is sampled as that model; the route is logged once per name |
 | `CHAT_MODEL_MAX_TOKENS` | `const.py` | `None` | Ollama max tokens. `None` is dropped by langchain-ollama/ollama, so the server applies its own default (local: fill-context; Cloud: model default). Was `-2`, rejected by Ollama Cloud (issue #614). |
 | `CHAT_MODEL_REPEAT_PENALTY` | `const.py` | `1.05` | Ollama repeat penalty |
 | `OLLAMA_GPT_EFFORT` | `const.py` | `"low"` | Effort hint for `gpt-oss` reasoning tag |
@@ -54,10 +55,10 @@ This document covers the named constants that affect integration behaviour, orga
 
 | Constant | Allowed values |
 |---|---|
-| `CHAT_MODEL_OLLAMA_SUPPORTED` | `gpt-oss`, `qwen2.5:32b`, `qwen3:32b`, `qwen3:8b` |
-| `CHAT_MODEL_OPENAI_SUPPORTED` | `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-4o`, `gpt-4.1`, `o4-mini` |
-| `CHAT_MODEL_GEMINI_SUPPORTED` | `gemini-3.7-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-lite` |
-| `CHAT_MODEL_ANTHROPIC_SUPPORTED` | `claude-opus-4-7`, `claude-sonnet-4-6`, `claude-haiku-4-5-20251001` |
+| `CHAT_MODEL_OLLAMA_SUPPORTED` | `qwen3.8`, `gpt-oss`, `qwen2.5:32b`, `qwen3:32b`, `qwen3:8b` |
+| `CHAT_MODEL_OPENAI_SUPPORTED` | `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6-luna` |
+| `CHAT_MODEL_GEMINI_SUPPORTED` | `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-2.5-flash-lite` |
+| `CHAT_MODEL_ANTHROPIC_SUPPORTED` | `claude-sonnet-5-6`, `claude-opus-5-6`, `claude-fable-5-2`, `claude-haiku-5-5`, `claude-opus-4-7`, `claude-sonnet-4-6`, `claude-haiku-4-5-20251001` |
 
 ---
 
@@ -68,8 +69,8 @@ This document covers the named constants that affect integration behaviour, orga
 | Constant | Default | Purpose |
 |---|---|---|
 | `RECOMMENDED_VLM_PROVIDER` | `ollama` | Default provider for image/camera analysis |
-| `RECOMMENDED_OLLAMA_VLM` | `qwen3-vl:8b` | Ollama VLM model |
-| `RECOMMENDED_OPENAI_VLM` | `gpt-5-nano` | OpenAI VLM model |
+| `RECOMMENDED_OLLAMA_VLM` | `qwen3.5:9b` | Ollama VLM model |
+| `RECOMMENDED_OPENAI_VLM` | `gpt-6-luna` | OpenAI VLM model |
 | `RECOMMENDED_GEMINI_VLM` | `gemini-3.5-flash-lite` | Gemini VLM model |
 | `RECOMMENDED_ANTHROPIC_VLM` | `claude-sonnet-4-6` | Anthropic VLM model |
 | `RECOMMENDED_OPENAI_COMPATIBLE_VLM` | `gpt-4o` | OpenAI-compatible VLM model |
@@ -94,10 +95,10 @@ This document covers the named constants that affect integration behaviour, orga
 
 | Constant | Allowed values |
 |---|---|
-| `VLM_OLLAMA_SUPPORTED` | `qwen2.5vl:7b`, `qwen3-vl:8b`, `gemma3:4b` |
-| `VLM_OPENAI_SUPPORTED` | `gpt-5-nano`, `gpt-4.1`, `gpt-4.1-nano` |
-| `VLM_GEMINI_SUPPORTED` | `gemini-3.7-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-lite` |
-| `VLM_ANTHROPIC_SUPPORTED` | `claude-opus-4-7`, `claude-sonnet-4-6`, `claude-haiku-4-5-20251001` |
+| `VLM_OLLAMA_SUPPORTED` | `qwen3.5:9b`, `qwen2.5vl:7b`, `qwen3-vl:8b`, `gemma3:4b` |
+| `VLM_OPENAI_SUPPORTED` | `gpt-6-luna`, `gpt-6.1-terra` |
+| `VLM_GEMINI_SUPPORTED` | `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-2.5-flash-lite` |
+| `VLM_ANTHROPIC_SUPPORTED` | `claude-sonnet-5-6`, `claude-opus-5-6`, `claude-haiku-5-5`, `claude-opus-4-7`, `claude-sonnet-4-6`, `claude-haiku-4-5-20251001` |
 
 ---
 
@@ -108,8 +109,8 @@ This document covers the named constants that affect integration behaviour, orga
 | Constant | Default | Purpose |
 |---|---|---|
 | `RECOMMENDED_SUMMARIZATION_MODEL_PROVIDER` | `ollama` | Default provider for context summarization |
-| `RECOMMENDED_OLLAMA_SUMMARIZATION_MODEL` | `qwen3:8b` | Ollama summarization model |
-| `RECOMMENDED_OPENAI_SUMMARIZATION_MODEL` | `gpt-5-nano` | OpenAI summarization model |
+| `RECOMMENDED_OLLAMA_SUMMARIZATION_MODEL` | `qwen3.5:9b` | Ollama summarization model |
+| `RECOMMENDED_OPENAI_SUMMARIZATION_MODEL` | `gpt-6-luna` | OpenAI summarization model |
 | `RECOMMENDED_GEMINI_SUMMARIZATION_MODEL` | `gemini-3.5-flash-lite` | Gemini summarization model |
 | `RECOMMENDED_ANTHROPIC_SUMMARIZATION_MODEL` | `claude-haiku-4-5-20251001` | Anthropic summarization model |
 | `RECOMMENDED_OPENAI_COMPATIBLE_SUMMARIZATION_MODEL` | `gpt-4o` | OpenAI-compatible summarization model |
@@ -130,10 +131,10 @@ This document covers the named constants that affect integration behaviour, orga
 
 | Constant | Allowed values |
 |---|---|
-| `SUMMARIZATION_MODEL_OLLAMA_SUPPORTED` | `qwen3:1.7b`, `qwen3:8b` |
-| `SUMMARIZATION_MODEL_OPENAI_SUPPORTED` | `gpt-5-nano`, `gpt-4.1`, `gpt-4.1-nano` |
-| `SUMMARIZATION_MODEL_GEMINI_SUPPORTED` | `gemini-3.7-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-lite` |
-| `SUMMARIZATION_MODEL_ANTHROPIC_SUPPORTED` | `claude-sonnet-4-6`, `claude-haiku-4-5-20251001` |
+| `SUMMARIZATION_MODEL_OLLAMA_SUPPORTED` | `qwen3.5:9b`, `qwen3:1.7b`, `qwen3:8b` |
+| `SUMMARIZATION_MODEL_OPENAI_SUPPORTED` | `gpt-6-luna`, `gpt-6.1-terra` |
+| `SUMMARIZATION_MODEL_GEMINI_SUPPORTED` | `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-2.5-flash-lite` |
+| `SUMMARIZATION_MODEL_ANTHROPIC_SUPPORTED` | `claude-haiku-5-5`, `claude-sonnet-5-6`, `claude-sonnet-4-6`, `claude-haiku-4-5-20251001` |
 
 ---
 
@@ -144,8 +145,8 @@ The model Sentinel's triage, discovery and explanation calls run on when a **Sen
 | Constant | Config key | Default | Description |
 |---|---|---|---|
 | `RECOMMENDED_SENTINEL_MODEL_PROVIDER` | `sentinel_model_provider` | `ollama` | Provider type the feature resolved to; absent when the feature is off |
-| `RECOMMENDED_OLLAMA_SENTINEL_MODEL` | `ollama_sentinel_model` | `qwen3:4b` | Ollama model; `qwen3:1.7b`, `qwen3:8b`, `qwen3:32b` and `gpt-oss` are listed too |
-| `RECOMMENDED_OPENAI_SENTINEL_MODEL` | `openai_sentinel_model` | `gpt-5-nano` | OpenAI model (the chat list) |
+| `RECOMMENDED_OLLAMA_SENTINEL_MODEL` | `ollama_sentinel_model` | `qwen3.5:9b` | Ollama model; `qwen3:1.7b`, `qwen3:4b`, `qwen3:8b`, `qwen3:32b` and `gpt-oss` are listed too |
+| `RECOMMENDED_OPENAI_SENTINEL_MODEL` | `openai_sentinel_model` | `gpt-6-luna` | OpenAI model (the chat list) |
 | `RECOMMENDED_OPENAI_COMPATIBLE_SENTINEL_MODEL` | `openai_compatible_sentinel_model` | `gpt-4o` | OpenAI-compatible model |
 | `RECOMMENDED_GEMINI_SENTINEL_MODEL` | `gemini_sentinel_model` | `gemini-3.5-flash-lite` | Gemini model (the chat list) |
 | `RECOMMENDED_ANTHROPIC_SENTINEL_MODEL` | `anthropic_sentinel_model` | `claude-haiku-4-5-20251001` | Anthropic model (the chat list) |
@@ -154,6 +155,7 @@ The model Sentinel's triage, discovery and explanation calls run on when a **Sen
 | `RECOMMENDED_OLLAMA_SENTINEL_URL` | `ollama_sentinel_url` | `http://localhost:11434` | The feature's Ollama server, written from its provider |
 | `SENTINEL_MODEL_TOP_P` | — | `1.0` | Top P for Sentinel when the feature's **Top P** is empty, on OpenAI, Gemini and Ollama (not OpenAI-compatible) |
 | `SENTINEL_MODEL_PREDICT` / `SENTINEL_MODEL_REPEAT_PENALTY` / `SENTINEL_MIRO_STAT` | — | `None` / `1.05` / `0` | Ollama generation settings, as for summarization |
+| `SENTINEL_EXPLAIN_NUM_PREDICT` / `SENTINEL_TRIAGE_NUM_PREDICT` | — | `300` / `200` (tokens) | Reply limit for an explanation / a triage call on an Ollama model with reasoning off, on the Sentinel Model or the Conversation model. It ends the reply of a model that reasons anyway before it holds the GPU until the timeout (#1065). Not set for discovery, `gpt-oss`, reasoning on, or other providers. A reply that reaches it is not used |
 
 ## Embeddings
 
@@ -163,6 +165,7 @@ The model Sentinel's triage, discovery and explanation calls run on when a **Sen
 |---|---|---|
 | `RECOMMENDED_EMBEDDING_MODEL_PROVIDER` | `ollama` | Default provider for embeddings |
 | `RECOMMENDED_OLLAMA_EMBEDDING_MODEL` | `mxbai-embed-large` | Ollama embedding model |
+| `CONF_OLLAMA_EMBEDDING_KEEPALIVE` | *(unset)* | Seconds to keep the Ollama embedding model loaded (0 to 900, or -1 to never unload). No default: while unset no keep-alive is sent and the server's own applies |
 | `RECOMMENDED_OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embedding model |
 | `RECOMMENDED_GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | Gemini embedding model |
 | `RECOMMENDED_OPENAI_COMPATIBLE_EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI-compatible embedding model |
@@ -175,6 +178,8 @@ The model Sentinel's triage, discovery and explanation calls run on when a **Sen
 | `EMBEDDING_MODEL_DIMS` | `const.py` | `1024` | Default vector dimensions for Ollama/OpenAI/Gemini embeddings |
 | `EMBEDDING_MODEL_CTX` | `const.py` | `512` | Maximum input token length for embedding queries |
 | `EMBEDDING_INDEX_TEXT_MAX_CHARS` | `agent/rag_embedding_text.py` | `1200` | Maximum characters embedded per vector-store content row (tool index) |
+| `EMBEDDING_CALL_TIMEOUT_S` | `core/fallback.py` | `60` (s) | How long one embedding provider may take to answer, plus `EMBEDDING_TIMEOUT_PER_TEXT_S` (0.25 s) per text. Leaves room for a cold model load (#1151) |
+| `EMBEDDING_TIMEOUT_HOLD_S` | `core/fallback.py` | `60` (s) | How long an embedding provider that timed out is skipped (#969) |
 
 **Supported model lists:**
 
@@ -269,6 +274,8 @@ The model Sentinel's triage, discovery and explanation calls run on when a **Sen
 | `VIDEO_ANALYZER_NOTIFICATION_COOLDOWN_MAX_S` | `const.py` | `600` (s) | Largest value the notification cooldown option accepts. Kept short because push delivery cannot be confirmed: it bounds how long quiet updates can follow a lost alert. |
 | `RECOMMENDED_VIDEO_ANALYZER_HOUSE_NOTIFICATION_COOLDOWN_S` | `const.py` | `0` (s, off) | Default for the house notification cooldown option (`video_analyzer_house_notification_cooldown_s`). |
 | `VIDEO_ANALYZER_HOUSE_NOTIFICATION_COOLDOWN_MAX_S` | `const.py` | `60` (s) | Largest value the house notification cooldown option accepts. It groups one event crossing cameras, so only a few seconds are useful. |
+| `RECOMMENDED_VIDEO_ANALYZER_RECORDING_MAX_FRAMES` | `const.py` | `8` | Default for the event recording frame cap option (`video_analyzer_recording_max_frames`); equals `RECORDING_MAX_FRAMES`, so an install that never sets it is unchanged. |
+| `VIDEO_ANALYZER_RECORDING_MAX_FRAMES_MAX` | `const.py` | `8` | Largest frame cap the option accepts. Raising the per-event model cost above the long-standing cap is not offered. |
 | `VIDEO_ANALYZER_DELETE_SNAPSHOTS` | `const.py` | `False` | Currently unused. Snapshot deletion is governed by the retention budget (`VIDEO_ANALYZER_SNAPSHOTS_TO_KEEP`) regardless of this value |
 | `VIDEO_ANALYZER_SNAPSHOTS_TO_KEEP` | `const.py` | `200` | Rolling snapshot retention budget per camera. Files register at capture time; on startup, analyzer-written snapshots that predate the restart are seeded into retention as the oldest entries. Cleanup pauses at protected files (`_latest/` assets, recently notified images), so the on-disk count can temporarily exceed the budget |
 | `VIDEO_ANALYZER_TRIGGER_ON_MOTION` | `const.py` | `True` | Trigger analysis on HA motion sensor state changes (also gates the ring-mqtt `event_select` trigger) |
@@ -316,6 +323,8 @@ The model Sentinel's triage, discovery and explanation calls run on when a **Sen
 | `RECOMMENDED_SENTINEL_RULE_ENTITY_EXCLUSIONS` | `sentinel_rule_entity_exclusions` | `{}` | Maps an anomaly type (or `"*"` for all types) → list of `entity_id`s or glob patterns (`*` and `?` wildcards only) to exclude from that rule. The settings form splits this one stored map across two fields — an entity picker for literal all-rules entity IDs, and an advanced JSON field for per-rule keys and glob patterns — and recombines them on save; the stored shape is unchanged. Type keys are exact; entries may use only lowercase entity-ID characters plus the wildcards, must contain a dot and at least one literal character, and be at most 256 characters (match-all entries like `"*"`, `"*.*"`, or character-class tricks like `"[!.]*.*"` are rejected). Applied to all finding sources (static rules, dynamic rules, baseline) before correlation and dispatch; exclusions under the entity's domain-mapped anomaly type or `"*"` also suppress event-driven triggering — those entities' state changes do not enqueue triggers (e.g. `{"appliance_power_duration": ["sensor.living_room_ac_power"], "camera_entry_unsecured": ["camera.map_*"]}`). |
 | `RECOMMENDED_SENTINEL_APPLIANCE_POWER_THRESHOLD_W` | `sentinel_appliance_power_threshold_w` | `100.0` (W) | Power level the `appliance_power_duration` rule treats as "appliance running". Sensor readings are normalized to watts from any HA power unit (W, kW, MW, GW, TW, mW, BTU/h) before comparison; power sensors reporting a non-power unit (e.g. VA) are skipped. |
 | `RECOMMENDED_SENTINEL_APPLIANCE_DURATION_MIN` | `sentinel_appliance_duration_min` | `60` (min) | Continuous minutes above the power threshold before `appliance_power_duration` fires |
+| `RECOMMENDED_SENTINEL_AWAY_PLUGS` | `sentinel_away_plugs` | `[]` | `switch` entities `plug_on_while_away` watches; empty turns the rule off |
+| `RECOMMENDED_SENTINEL_AWAY_PLUG_DELAY_MIN` | `sentinel_away_plug_delay_min` | `10` (min) | Minutes everyone must be away before a listed plug that is on is reported |
 
 **Code-only:**
 
@@ -346,7 +355,7 @@ The model Sentinel's triage, discovery and explanation calls run on when a **Sen
 
 | Constant | Config key | Default | Purpose |
 |---|---|---|---|
-| `RECOMMENDED_SENTINEL_AUTONOMY_LEVEL` | `sentinel_autonomy_level` | `1` | `0` = passive (no finding alerts or daily digest; baseline and setup notices still sent); `1` = notify only; `2`/`3` = reserved for automatic actions, which the settings below would enable but which are not in the options yet. Set in Sentinel Advanced setup |
+| `RECOMMENDED_SENTINEL_AUTONOMY_LEVEL` | `sentinel_autonomy_level` | `1` | `0` = passive (no finding alerts or daily digest; baseline and setup notices still sent); `1` = notify only; `2`/`3` = automatic actions, today as a dry run only (see the settings below). Set in Sentinel Advanced setup |
 | `RECOMMENDED_SENTINEL_RUNTIME_OVERRIDE_TTL_MINUTES` | `sentinel_runtime_override_ttl_minutes` | `60` | How long a runtime autonomy-level override lasts before reverting to the configured value |
 | `RECOMMENDED_SENTINEL_REQUIRE_PIN_FOR_LEVEL_INCREASE` | `sentinel_require_pin_for_level_increase` | `False` | Require the Sentinel PIN to increase autonomy level via the `sentinel_set_autonomy_level` service |
 
@@ -358,11 +367,11 @@ The model Sentinel's triage, discovery and explanation calls run on when a **Sen
 
 | Constant | Config key | Default | Purpose |
 |---|---|---|---|
-| `RECOMMENDED_SENTINEL_AUTO_EXECUTION_ENABLED` | `sentinel_auto_execution_enabled` | `False` | Allow Sentinel to run a finding's own actions (the service calls and targets its rule names) autonomously (requires autonomy level ≥ 2). Not settable from the options yet. |
-| `RECOMMENDED_SENTINEL_AUTO_EXECUTE_MAX_ACTIONS_PER_HOUR` | `sentinel_auto_execute_max_actions_per_hour` | `5` | Rate cap on autonomous actions to prevent runaway execution |
+| `RECOMMENDED_SENTINEL_AUTO_EXECUTION_ENABLED` | `sentinel_auto_execution_enabled` | `False` | Allow Sentinel to run a finding's own actions (the service calls and targets its rule names) autonomously (requires autonomy level ≥ 2). Not settable: always off until automatic actions are released. |
+| `RECOMMENDED_SENTINEL_AUTO_EXECUTE_MAX_ACTIONS_PER_HOUR` | `sentinel_auto_execute_max_actions_per_hour` | `5` | Rate cap on autonomous actions to prevent runaway execution; a dry run counts what it would have run. Set in Sentinel Advanced setup (1–60) |
 | `RECOMMENDED_SENTINEL_EXECUTION_IDEMPOTENCY_WINDOW_MINUTES` | `sentinel_execution_idempotency_window_minutes` | `15` | Duplicate-execution suppression window; the same action on the same finding will not fire twice within this period |
-| `RECOMMENDED_SENTINEL_AUTO_EXEC_CANARY_MODE` | `sentinel_auto_exec_canary_mode` | `False` | Report what auto-execution *would* do, as a line in the finding's notification, without executing (works whether or not live execution is on). Not settable from the options yet. |
-| `RECOMMENDED_SENTINEL_AUTO_EXECUTE_ALLOWED_SERVICES` | `sentinel_auto_execute_allowed_services` | `[]` | Explicit allowlist of domains or `domain.service` calls Sentinel may invoke autonomously. Empty = no services permitted. Critical actions (Critical Action PIN rules, alarm panel and cover actions, lock actions other than `lock.lock`, anything that starts a script, scene or automation) are never run, whatever is listed. Not settable from the options yet. |
+| `RECOMMENDED_SENTINEL_AUTO_EXEC_CANARY_MODE` | `sentinel_auto_exec_canary_mode` | `False` | Report what auto-execution *would* do, as a line in the finding's notification, without executing (works whether or not live execution is on). Set in Sentinel Advanced setup |
+| `RECOMMENDED_SENTINEL_AUTO_EXECUTE_ALLOWED_SERVICES` | `sentinel_auto_execute_allowed_services` | `[]` | Explicit allowlist of `domain.service` calls Sentinel may invoke autonomously; only those in `SENTINEL_AUTO_EXECUTE_SERVICES` are read. Empty = no services permitted. Critical actions (Critical Action PIN rules, alarm panel and cover actions, lock actions other than `lock.lock`, anything that starts a script, scene or automation) are never run, whatever is listed. Set in Sentinel Advanced setup, which offers only the services a built-in rule calls (`SENTINEL_AUTO_EXECUTE_SERVICES`, today `switch.turn_off`) |
 
 **Code-only:**
 
@@ -383,6 +392,8 @@ The model Sentinel's triage, discovery and explanation calls run on when a **Sen
 | `RECOMMENDED_SENTINEL_TRIAGE_TIMEOUT_SECONDS` | `sentinel_triage_timeout_seconds` | `10` (s) | Max wait for triage LLM response. On timeout the decision defaults to `notify`. |
 | `RECOMMENDED_SENTINEL_TRIAGE_MAX_PER_RUN` | `sentinel_triage_max_per_run` | `5` | Most findings one Sentinel run sends to the triage model; the rest pass through untriaged (`triage_cap`). The same limit caps a run's explanation calls. Local shared models only (`sentinel_calls_gated`); bounds the burst a model shared with chat sees (#866). |
 | `SENTINEL_TRIAGE_CALL_GAP_S` | — | `1.0` (s) | Pause between two Sentinel model calls (triage, explanation or discovery, across runs) on a local shared model, so a chat turn arriving between them starts without cancelling anything (#866). |
+| `SENTINEL_TRIAGE_BATTERY_FLOOR_PCT` | — | `10.0` (%) | A low-battery finding whose lowest triggering reading is at or below this level skips LLM triage (`triage_battery_floor`), so a model cannot suppress a nearly empty battery; quiet hours, snooze and cooldowns still apply (#1085). |
+| `LOW_BATTERY_SENSORS_TEMPLATE` | — | `"low_battery_sensors"` | Template id of an approved low-battery rule. Its findings are typed by the rule's own id and carry this in `evidence["template_id"]`, which the notifier, explainer and triage read. |
 
 ---
 
@@ -536,7 +547,7 @@ The same rules screen two surfaces: direct tool calls from the conversation agen
 
 | Constant | Config key | Default | Purpose |
 |---|---|---|---|
-| `RECOMMENDED_OPENAI_STT_MODEL` | `model_name` | `gpt-4o-mini-transcribe` | Default OpenAI Whisper model for the STT provider. Supported values: `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`. |
+| `RECOMMENDED_OPENAI_STT_MODEL` | `model_name` | `gpt-transcribe` | Default OpenAI model for the STT provider. Also offered until OpenAI shuts them down on 2027-02-26: `gpt-4o-mini-transcribe`, `gpt-4o-transcribe`, `whisper-1`. |
 
 **Code-only:**
 
@@ -552,8 +563,9 @@ The same rules screen two surfaces: direct tool calls from the conversation agen
 
 | Constant | Config key | Default | Purpose |
 |---|---|---|---|
-| `RECOMMENDED_OPENAI_TTS_MODEL` | `model_name` | `gpt-4o-mini-tts` | Default OpenAI speech model for the TTS provider. Supported values: `gpt-4o-mini-tts`, `tts-1`, `tts-1-hd`. |
-| `RECOMMENDED_OPENAI_TTS_VOICE` | `voice` | `alloy` | Default OpenAI voice; any of the 13 built-in voices in `OPENAI_TTS_VOICES` can be chosen, and the configured one leads the Assist pipeline's voice list. |
+| `RECOMMENDED_OPENAI_TTS_MODEL` | `model_name` | `gpt-realtime-2.1-mini` (`OPENAI_REALTIME_TTS_MODEL`) | Default OpenAI model for the TTS provider, spoken through the Realtime API (`core/realtime_tts.py`). Also offered: `gpt-4o-mini-tts`, `tts-1`, `tts-1-hd`, shut down by OpenAI on 2027-01-06; from that date a provider with one of them saved is spoken by `OPENAI_REALTIME_TTS_MODEL`. Any model starting with `OPENAI_REALTIME_TTS_MODEL_PREFIX` (`gpt-realtime`) goes through the Realtime API. |
+| `RECOMMENDED_OPENAI_TTS_VOICE` | `voice` | `marin` (`OPENAI_REALTIME_TTS_FALLBACK_VOICE`) | Default OpenAI voice; the configured one leads the Assist pipeline's voice list. `OPENAI_TTS_VOICES` lists all 13 built-in voices; `OPENAI_REALTIME_TTS_VOICES` the 10 the Realtime API has. Another saved voice is spoken as `marin` on a Realtime model, except a custom voice id (`OPENAI_CUSTOM_VOICE_PREFIX`, `voice_`). |
+| `OPENAI_REALTIME_TTS_SPEED_MAX` | — (caps `speed`) | `1.5` | The Realtime API's top output speed; a faster saved speed (the form allows `TTS_SPEED_MAX`) is clamped to it. |
 | `RECOMMENDED_LOCAL_TTS_MODEL` | `model_name` | `speaches-ai/Kokoro-82M-v1.0-ONNX` | Default model for a local OpenAI-compatible TTS server (Speaches). Any model ID the server serves can be typed in. |
 | `RECOMMENDED_LOCAL_TTS_VOICE` | `voice` | `af_heart` | Default voice for the local model. |
 | `TTS_SPEED_DEFAULT` | `speed` | `1.0` (range `TTS_SPEED_MIN`–`TTS_SPEED_MAX`, 0.25–4.0) | Playback speed multiplier; the default is not sent to the backend. |

@@ -53,8 +53,13 @@ _AUTO_EXEC_TERMINAL: frozenset[str] = frozenset(
 # action_outcome statuses written by ActionHandler for user-triggered executions.
 # "agent_called" = conversation agent invoked; "event_fired" = blueprint hook fired.
 # Both are treated as successful for action_success_rate purposes.
-_USER_EXEC_SUCCESS: frozenset[str] = frozenset({"agent_called", "event_fired"})
-_USER_EXEC_FAILURE: frozenset[str] = frozenset({"blocked", "missing_finding"})
+# "executed" = an Execute tap made the finding's own calls, and they show (#789).
+_USER_EXEC_SUCCESS: frozenset[str] = frozenset(
+    {"agent_called", "event_fired", "executed"}
+)
+_USER_EXEC_FAILURE: frozenset[str] = frozenset(
+    {"blocked", "missing_finding", "execute_failed"}
+)
 
 # Known trigger source keys exposed in the 24-hour breakdown attribute.
 _TRIGGER_SOURCE_KEYS: tuple[str, ...] = ("poll", "event", "on_demand")
@@ -104,15 +109,30 @@ def _compute_kpis(records: list[dict[str, Any]]) -> dict[str, Any]:  # noqa: PLR
             if status in _AUTO_EXEC_TERMINAL:
                 auto_exec_count += 1
                 action_total += 1
-                if status in {"success", "partial"}:
+                unconfirmed = any(
+                    result.get("not_confirmed")
+                    for result in action_outcome.get("actions") or []
+                    if isinstance(result, dict)
+                )
+                if status in {"success", "partial"} and not unconfirmed:
                     action_success_count += 1
-                elif status == "error":
+                elif status == "error" or unconfirmed:
+                    # A call that was answered, with a device that never
+                    # showed the change, did not work (#789).
                     auto_exec_failure_count += 1
             elif status in _USER_EXEC_SUCCESS:
                 action_total += 1
                 action_success_count += 1
             elif status in _USER_EXEC_FAILURE:
                 action_total += 1
+        # A tap on an alert whose automatic action is on record: the tap's own
+        # outcome is kept beside it and counts as its own action (#789).
+        response_status = (r.get("response_outcome") or {}).get("status", "")
+        if response_status in _USER_EXEC_SUCCESS:
+            action_total += 1
+            action_success_count += 1
+        elif response_status in _USER_EXEC_FAILURE:
+            action_total += 1
 
         # Only count user-facing metrics for findings that were actually notified.
         # Suppressed findings never reach the user and cannot receive responses.
@@ -309,6 +329,10 @@ class SentinelHealthSensor(SensorEntity):
             self._attrs.update(self._sentinel.autonomy_status())
             # Change alerts still owed, by kind (#802).
             self._attrs.update(self._sentinel.owed_status())
+            # Whether triage still decides anything: it fails open, so a
+            # model that stopped answering only shows as more alerts (#1188).
+            for key, val in self._sentinel.triage_health().items():
+                self._attrs[f"triage_{key}"] = val
 
         # Merge trigger scheduler statistics.
         scheduler_stats: dict[str, Any] = run_stats.get("scheduler", {})
@@ -320,12 +344,18 @@ class SentinelHealthSensor(SensorEntity):
             disc_stats = self._discovery_engine.discovery_cycle_stats
             for key, val in disc_stats.items():
                 self._attrs[f"discovery_{key}"] = val
+            # How the cycles end: a failed one also reads 0/0/0 above (#1173).
+            for key, val in (await self._discovery_engine.async_health()).items():
+                self._attrs[f"discovery_{key}"] = val
         else:
             for key in (
                 "candidates_generated",
                 "candidates_novel",
                 "candidates_deduplicated",
                 "unsupported_ttl_expired",
+                "last_outcome",
+                "last_success",
+                "consecutive_failures",
             ):
                 self._attrs[f"discovery_{key}"] = None
 

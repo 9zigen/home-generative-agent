@@ -10,6 +10,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import aiofiles
 import homeassistant.util.dt as dt_util
+import psycopg
 import voluptuous as vol
 import yaml
 from homeassistant.components import camera
@@ -49,9 +51,11 @@ from voluptuous import MultipleInvalid
 from ..const import (  # noqa: TID252
     AUTOMATION_TOOL_BLUEPRINT_NAME,
     AUTOMATION_TOOL_EVENT_REGISTERED,
+    CAPTION_RETENTION_DAYS,
     CONF_CRITICAL_ACTION_PIN_HASH,
     CONF_CRITICAL_ACTION_PIN_SALT,
     CONF_NOTIFY_SERVICE,
+    CONF_VIDEO_ANALYZER_MODE,
     CONF_VLM_PROMPT_EXTRA,
     CONF_VLM_RESPONSE_LANGUAGE,
     CRITICAL_PIN_MAX_LEN,
@@ -76,6 +80,7 @@ from ..const import (  # noqa: TID252
     VLM_USER_KW_TEMPLATE,
     VLM_USER_PROMPT,
 )
+from ..core.caption_store import async_caption_history  # noqa: TID252
 from ..core.conversation_helpers import _resolve_entity_id  # noqa: TID252
 from ..core.fallback import (  # noqa: TID252
     ProviderRefusedError,
@@ -90,6 +95,7 @@ from ..core.memories import (  # noqa: TID252
     store_available,
 )
 from ..core.utils import extract_final, verify_pin  # noqa: TID252
+from ..core.video_helpers import epoch_from_path  # noqa: TID252
 from ..sentinel.network_audit import (  # noqa: TID252
     NetworkAuditReport,
 )
@@ -118,7 +124,7 @@ from .automation_targets import (
     normalize_notify_service,
     service_exists,
 )
-from .camera_activity import get_camera_last_events_from_states
+from .camera_activity import camera_area_name, get_camera_last_events_from_states
 from .critical_push import CriticalPushResult, apply_critical_push
 from .helpers import (
     MAX_PIN_ATTEMPTS,
@@ -132,7 +138,6 @@ from .helpers import (
     TOOL_STATUS_PARTIAL,
     ConfigurableData,
     IntentResults,
-    base_tool_name,
     drop_empty_args,
     intent_results,
     keep_pin_prompt,
@@ -148,6 +153,7 @@ from .helpers import (
     resolve_critical_action_policy,
     sanitize_tool_args,
     sanitize_tool_text,
+    script_reported_failure,
     tool_call_data,
     with_failure_note,
 )
@@ -214,8 +220,33 @@ async def resolve_entity_ids(  # noqa: D417
     return resolved
 
 
-def _map_alarm_service(tool_name: str, requested_state: str) -> str:
-    """Map requested alarm state or intent to the HA service."""
+ALARM_TOOL = "alarm_control"
+
+
+@dataclass(frozen=True)
+class AlarmCall:
+    """The one service call an `alarm_control` request makes."""
+
+    entity_id: str
+    service: str
+    code: str
+
+
+_ALARM_ARGS = ("name", "entity_id", "state", "code")
+# Set by the graph's tool node for the one `alarm_control` call its task
+# runs, after the Critical Action PIN check let that call through.
+SCREENED_ALARM_CALL: ContextVar[AlarmCall | None] = ContextVar(
+    "hga_screened_alarm_call", default=None
+)
+
+
+def _map_alarm_service(requested_state: str) -> str:
+    """
+    Map the requested alarm state to the HA service.
+
+    No state arms home, as the tool's description says. It used to disarm,
+    as any word the map does not know did.
+    """
     service_map = {
         "arm_home": "alarm_arm_home",
         "home": "alarm_arm_home",
@@ -236,9 +267,18 @@ def _map_alarm_service(tool_name: str, requested_state: str) -> str:
         "off": "alarm_disarm",
         "disarmed": "alarm_disarm",
     }
-    is_arm_intent = base_tool_name(tool_name) == "HassTurnOn"
-    default_service = "alarm_arm_home" if is_arm_intent else "alarm_disarm"
-    return service_map.get(requested_state, default_service)
+    if not requested_state:
+        return "alarm_arm_home"
+    service = service_map.get(requested_state)
+    if service is None:
+        # Never guessed: an unknown word used to disarm (#1206).
+        msg = (
+            f"Unknown alarm state {requested_state[:40]!r}; use one of "
+            "arm_home, arm_away, arm_night, arm_vacation, arm_custom_bypass "
+            "or disarm."
+        )
+        raise HomeAssistantError(msg)
+    return service
 
 
 def _extract_alarm_code(tool_args: dict[str, Any]) -> str:
@@ -338,20 +378,44 @@ def _alarm_warning(*, is_arm_request: bool, inferred_status: str) -> str | None:
     return None
 
 
+def resolve_alarm_call(hass: HomeAssistant, tool_args: Mapping[str, Any]) -> AlarmCall:
+    """
+    Return the panel, service and code an `alarm_control` request names.
+
+    Read once, by the Critical Action PIN check and by the tool, so the call
+    that is screened is the call that runs (#1206). Raises HomeAssistantError
+    for a request the tool refuses: an unknown state, no code, no panel.
+    """
+    # Only the tool's own arguments, without the empty ones, as the tool
+    # gets them: a null code is no code, and a slot the tool does not take
+    # gives none.
+    args = {
+        key: tool_args[key]
+        for key in _ALARM_ARGS
+        if tool_args.get(key) not in (None, "")
+    }
+    service = _map_alarm_service(str(args.get("state") or "").strip().lower())
+    code = _extract_alarm_code(args)
+    return AlarmCall(_resolve_alarm_entity(hass, args), service, code)
+
+
 async def _perform_alarm_control(
-    hass: HomeAssistant, tool_name: str, tool_args: dict[str, Any]
+    hass: HomeAssistant, tool_args: dict[str, Any]
 ) -> dict[str, Any]:
     """Arm or disarm an alarm_control_panel entity and report its state."""
-    requested_state = str(tool_args.get("state") or "").lower()
-    resolved_service = _map_alarm_service(tool_name, requested_state)
-    code = _extract_alarm_code(tool_args)
-    entity_id = _resolve_alarm_entity(hass, tool_args)
+    # The call the PIN check let through, when it screened this one: resolved
+    # again, a panel removed in between could give way to another (#1206).
+    call = SCREENED_ALARM_CALL.get() or resolve_alarm_call(hass, tool_args)
+    return await run_alarm_call(hass, call)
 
-    data: dict[str, Any] = {"entity_id": entity_id, "code": code}
+
+async def run_alarm_call(hass: HomeAssistant, call: AlarmCall) -> dict[str, Any]:
+    """Make an alarm panel's service call and report the panel's state."""
+    entity_id, resolved_service = call.entity_id, call.service
     await hass.services.async_call(
         "alarm_control_panel",
         resolved_service,
-        data,
+        {"entity_id": entity_id, "code": call.code},
         blocking=True,
     )
 
@@ -1696,7 +1760,7 @@ def _quoted_tool_text(text: str) -> str:
     )
 
 
-async def _execute_pending_action(  # noqa: PLR0911, PLR0912
+async def _execute_pending_action(  # noqa: PLR0911, PLR0912, PLR0915
     resolved_action_id: str,
     action: dict[str, Any],
     cfg: Mapping[str, Any],
@@ -1716,6 +1780,8 @@ async def _execute_pending_action(  # noqa: PLR0911, PLR0912
         return await _execute_pending_automation(
             resolved_action_id, action, cfg, deadline
         )
+    if tool_name == ALARM_TOOL:
+        return await _execute_pending_alarm(resolved_action_id, action, cfg, deadline)
 
     ha_llm_api, api_err = _ensure_api(cfg)
     if api_err or ha_llm_api is None:
@@ -1805,16 +1871,110 @@ async def _execute_pending_action(  # noqa: PLR0911, PLR0912
         reply_key, outcome = "action_outcome_unknown", PIN_OUTCOME_UNKNOWN
         failure = type(err).__name__
     else:
-        if not response.error and status != "error":
-            return _completed_reply(cfg, action, resolved_action_id, data, status), None
-        # HA 2026.10's error flag gets the same reply as a raised error.
-        failure = _tool_failure_reason(data) or (
-            content if status == "error" else json.dumps(response.data, default=str)
+        script_failure = (
+            None
+            if response.error or status == "error"
+            else script_reported_failure(data)
         )
+        if script_failure is not None:
+            # The script says it failed, but it may have acted first: no
+            # "failed", which invites a second unlock or arm (#1097).
+            reply_key, outcome = "script_reported_failure", PIN_OUTCOME_UNKNOWN
+            failure = script_failure
+        elif not response.error and status != "error":
+            return _completed_reply(cfg, action, resolved_action_id, data, status), None
+        else:
+            # HA 2026.10's error flag gets the same reply as a raised error.
+            failure = _tool_failure_reason(data) or (
+                content if status == "error" else json.dumps(response.data, default=str)
+            )
     _record_confirmed(cfg, action, outcome)
     reply = pin_msg(cfg.get("hass"), reply_key, err=_quoted_tool_text(failure))
     # "May have run" is no failure to retry (#1023 review): only a call that
     # did not act is a ToolFailure.
+    return None, reply if outcome == PIN_OUTCOME_UNKNOWN else ToolFailure(reply)
+
+
+def held_alarm_args(call: AlarmCall) -> dict[str, Any]:
+    """
+    Return an alarm call as the PIN check reads it and a held action keeps it.
+
+    Shaped like a service call on the panel, so the rules screen it and the
+    PIN line names it like any other. The alarm code stays with the held
+    action, in memory, until the PIN is given or the action expires.
+    """
+    return {
+        "domain": "alarm_control_panel",
+        "service": call.service,
+        "entity_id": call.entity_id,
+        "code": call.code,
+    }
+
+
+def _held_alarm_call(
+    hass: HomeAssistant | None, action: Mapping[str, Any]
+) -> AlarmCall | None:
+    """Return the held alarm call, or None when it can no longer run as held."""
+    args = action.get("tool_args")
+    if hass is None or not isinstance(args, Mapping):
+        return None
+    entity_id, service, code = (args.get(k) for k in ("entity_id", "service", "code"))
+    if not (
+        isinstance(entity_id, str)
+        and isinstance(code, str)
+        and isinstance(service, str)
+        and service.startswith("alarm_")
+        # The panel the PIN line named, never another one resolved now.
+        and entity_id.startswith("alarm_control_panel.")
+        and hass.states.get(entity_id) is not None
+    ):
+        return None
+    return AlarmCall(entity_id, service, code)
+
+
+async def _execute_pending_alarm(
+    resolved_action_id: str,
+    action: dict[str, Any],
+    cfg: Mapping[str, Any],
+    deadline: float,
+) -> tuple[str | None, str | None]:
+    """Run a PIN-confirmed `alarm_control` call once, as it was held (#1206)."""
+    hass = cfg.get("hass")
+    call = _held_alarm_call(hass, action)
+    if hass is None or call is None:
+        cfg.get("pending_actions", {}).pop(resolved_action_id, None)
+        return None, ToolFailure(pin_msg(hass, "pending_action_not_found_or_expired"))
+    if not _claim_pending_action(cfg, resolved_action_id):
+        return None, ToolFailure(pin_msg(hass, "pending_action_not_found_or_expired"))
+
+    reply_key, outcome = "action_execute_failed", PIN_OUTCOME_FAILED
+    try:
+        async with asyncio.timeout_at(deadline):
+            result = await run_alarm_call(hass, call)
+    except (HomeAssistantError, vol.Invalid) as err:
+        # The panel refused the call: a wrong alarm code, most often.
+        failure = repr(err)
+    except Exception as err:
+        # Claimed already, so the panel may have acted.
+        LOGGER.exception("PIN-confirmed alarm call ended with an unexpected error")
+        reply_key, outcome = "action_outcome_unknown", PIN_OUTCOME_UNKNOWN
+        failure = type(err).__name__
+    else:
+        if result.get("success"):
+            _record_confirmed(cfg, action, PIN_OUTCOME_DONE)
+            return json.dumps(
+                {
+                    "status": "completed",
+                    "action_id": resolved_action_id,
+                    "result": result.get("result_text"),
+                }
+            ), None
+        # The service ran, but the panel does not show the state asked for:
+        # no "failed", which invites a second arm or disarm.
+        reply_key, outcome = "action_outcome_unknown", PIN_OUTCOME_UNKNOWN
+        failure = str(result.get("result_text") or "").strip()
+    _record_confirmed(cfg, action, outcome)
+    reply = pin_msg(hass, reply_key, err=_quoted_tool_text(failure))
     return None, reply if outcome == PIN_OUTCOME_UNKNOWN else ToolFailure(reply)
 
 
@@ -1898,7 +2058,7 @@ async def alarm_control(  # noqa: D417, PLR0913
     tool_args = {k: v for k, v in tool_args.items() if v not in (None, "")}
 
     try:
-        result = await _perform_alarm_control(hass, "alarm_control", tool_args)
+        result = await _perform_alarm_control(hass, tool_args)
     except HomeAssistantError as err:
         return ToolFailure(f"Error controlling alarm: {err}")
     return json.dumps(result)
@@ -1946,36 +2106,55 @@ def _is_numeric_series(state_values: list[dict[str, str]]) -> bool:
 
 
 _SUMMARY_MAX_STATES = 10
+# A return to a state this soon after leaving it is flagged as a possible
+# sensor bounce. Duration alone cannot tell a bounce from a real event: on the
+# box's front door (#1103) a 0-4 s "closed" read inside one opening sat next
+# to real 4 s openings, so a quick return is still counted, only flagged.
+_QUICK_REENTRY = timedelta(seconds=10)
 
 
-def _summarize_state_changes(
+def _summarize_state_changes(  # noqa: PLR0912
     data: list[dict[str, str]],
     period: tuple[datetime, datetime] | None = None,
     limit: int = HISTORY_TOOL_CONTEXT_LIMIT,
 ) -> dict[str, Any]:
     """
-    Return a discrete history, or its latest changes and a summary of all.
+    Return a discrete history's changes and a summary of each state.
 
     Sampling every Nth entry of a history that alternates (off, on, off, ...)
     with an even N kept one state only, so a light that toggled 100 times
     read as never on (#715). Rows that repeat the previous state (a
     thermostat records one per attribute update) are dropped first, so the
-    limit counts changes. Over `limit` changes, the latest `limit` are kept
-    whole, and each state gets, over the whole period: how many times it was
-    entered, when first and last, and the minutes spent in it. A blip to
-    unavailable or unknown and back does not count as entering the state
-    again.
+    limit counts changes. Over `limit` changes, only the latest `limit` are
+    listed.
+
+    Each state also gets, over the whole period: how many times it was
+    entered, when first and last, and the minutes spent in it. The model used
+    to count a short list itself, and qwen3.8 gave 9, 10 and 13 for the same
+    14 door openings (#1103). A short history with more distinct states than
+    the summary keeps (a timestamp sensor, a media player's sources) is
+    returned as the list alone, since a summary capped at
+    `_SUMMARY_MAX_STATES` would leave some out. The state at the start of the
+    period is marked ``in_state_at_start``: it was not entered in the period,
+    so its ``times_entered`` does not count it. A blip to unavailable or
+    unknown and back does not count as entering the state again. A return to
+    a state within `_QUICK_REENTRY` of leaving it is counted and also tallied
+    in ``quick_reentries``, so the answer can mention a possible bounce.
     """
     changes: list[dict[str, str]] = []
     for value in _state_values(data):
         if not changes or value["state"] != changes[-1]["state"]:
             changes.append(value)
-    if len(changes) <= limit:
+    truncated = len(changes) > limit
+    if not changes or (
+        not truncated and len({c["state"] for c in changes}) > _SUMMARY_MAX_STATES
+    ):
         return {"values": changes}
 
     times = [dt_util.parse_datetime(c["last_changed"]) for c in changes]
     start, end = period or (times[0], times[-1])
     stats: dict[str, dict[str, Any]] = {}
+    left_at: dict[str, datetime] = {}
     previous_known: str | None = None
     for i, change in enumerate(changes):
         state = change["state"]
@@ -1989,26 +2168,46 @@ def _summarize_state_changes(
             entry["times_entered"] += 1
             entry.setdefault("first_entered", change["last_changed"])
             entry["last_entered"] = change["last_changed"]
+            left = left_at.get(state)
+            if (
+                not unavailable
+                and left is not None
+                and began is not None
+                and began - left <= _QUICK_REENTRY
+            ):
+                entry["quick_reentries"] = entry.get("quick_reentries", 0) + 1
+        if i and began is not None:
+            left_at[changes[i - 1]["state"]] = began
         if not unavailable:
             previous_known = state
+    stats[changes[0]["state"]]["in_state_at_start"] = True
     ranked = sorted(stats.items(), key=lambda kv: -kv[1]["minutes_in_state"])
     states = {
         state: {**entry, "minutes_in_state": round(entry["minutes_in_state"], 1)}
         for state, entry in ranked[:_SUMMARY_MAX_STATES]
     }
-    note = (
-        f"{len(changes)} state changes in this period; values lists only the "
-        f"latest {limit}. states covers the whole period: times_entered, "
-        "first_entered, last_entered and minutes_in_state per state."
-    )
+    notes: list[str] = []
+    if truncated:
+        notes.append(
+            f"{len(changes)} state changes in this period; values lists only "
+            f"the latest {limit}. states covers the whole period: times_entered, "
+            "first_entered, last_entered and minutes_in_state per state."
+        )
+    if any("quick_reentries" in entry for entry in states.values()):
+        notes.append(
+            "times_entered is the count. quick_reentries is how many of those "
+            f"came within {int(_QUICK_REENTRY.total_seconds())} s of leaving "
+            "the state; mention them as possible sensor bounces, do not "
+            "subtract them."
+        )
     if start is not None and times[0] is not None and times[0] > start:
-        note += f" No history before {changes[0]['last_changed']}."
-    return {
-        "state_at_start": changes[0],
-        "states": states,
-        "values": changes[-limit:],
-        "note": note,
-    }
+        notes.append(f"No history before {changes[0]['last_changed']}.")
+    result: dict[str, Any] = {"states": states, "values": changes[-limit:]}
+    if truncated:
+        result = {"state_at_start": changes[0], **result}
+    if notes:
+        result["note"] = " ".join(notes)
+    return result
 
 
 def _gen_dict_extract(key: str, var: dict) -> Generator[str]:
@@ -2148,7 +2347,7 @@ async def _fetch_data_from_long_term_stats(
     return parsed_result
 
 
-def _as_utc(dattim: str, default: datetime, error_message: str) -> datetime:
+def _as_utc(dattim: str | None, default: datetime, error_message: str) -> datetime:
     """
     Convert a local wall-clock datetime string into a UTC datetime.datetime.
 
@@ -2174,7 +2373,12 @@ def _as_utc(dattim: str, default: datetime, error_message: str) -> datetime:
     if dattim is None:
         return default
 
-    parsed_datetime = dt_util.parse_datetime(dattim)
+    try:
+        parsed_datetime = dt_util.parse_datetime(dattim)
+    except ValueError:
+        # A well-formed but impossible date ("2026-02-29T10:00:00") raises
+        # instead of returning None; the model is told the same either way.
+        parsed_datetime = None
     if parsed_datetime is None:
         raise HomeAssistantError(error_message)
 
@@ -2256,8 +2460,8 @@ async def _get_existing_entity_id(
 async def get_entity_history(  # noqa: D417
     friendly_names: list[str],
     domains: list[str],
-    local_start_time: str,
-    local_end_time: str,
+    local_start_time: str | None = None,
+    local_end_time: str | None = None,
     *,
     # Hide these arguments from the model.
     config: Annotated[RunnableConfig, InjectedToolArg()],
@@ -2276,9 +2480,13 @@ async def get_entity_history(  # noqa: D417
             for example, ["binary_sensor", "light"]. These must be in the same order as
             friendly_names.
         local_start_time: Start of the period in "%Y-%m-%dT%H:%M:%S" local time.
-            Use the home's local wall-clock time and no UTC offset.
+            Use the home's local wall-clock time and no UTC offset. Leave out
+            both times when the user names no period: the last 24 hours is
+            used, and the result says so. Leave out only this one for a
+            period ending at a time: the 24 hours before it is used.
         local_end_time: End of the period in "%Y-%m-%dT%H:%M:%S" local time.
-            Use the home's local wall-clock time and no UTC offset.
+            Use the home's local wall-clock time and no UTC offset. Leave out
+            only this one for "since" a time: the period runs up to now.
 
     Returns:
         Entity histories in local time format, for example:
@@ -2288,11 +2496,18 @@ async def get_entity_history(  # noqa: D417
                     {"state": "on", "last_changed": "2025-07-24T04:47:28-0700"},
                     ...]}
             }.
-        When a device changed state more times than can be listed, its entry
-        lists only the latest changes in "values" and adds "state_at_start",
-        "states" (for each state over the whole period: times_entered,
-        first_entered, last_entered, minutes_in_state) and a "note". Answer
-        counts, first times and durations from "states".
+        A device whose states are not numbers usually also gets "states": for
+        each state over the whole period, times_entered, first_entered,
+        last_entered, minutes_in_state, in_state_at_start for the state it
+        was already in when the period began (not counted in times_entered),
+        and quick_reentries when it came back within seconds. A "note" may
+        explain more. When "states" is present, answer counts, first times
+        and durations from it, not by counting "values". When a device
+        changed state more times than can be listed, "values" lists only the
+        latest changes and "state_at_start" gives the state the period began
+        in.
+        When a time was left out, "period_used" says which period was used;
+        state it in the answer.
         On error, returns {"error": "<description>"} so the model can report the
         problem to the user (e.g. ambiguous entity name) and request clarification.
 
@@ -2322,22 +2537,31 @@ async def get_entity_history(  # noqa: D417
         LOGGER.debug("get_entity_history: %s", e)
         return {"error": str(e)}
 
+    # gpt-oss fills a time it was told to leave out with "" (#1120).
+    local_start_time = _given_time(local_start_time)
+    local_end_time = _given_time(local_end_time)
     now = dt_util.utcnow()
     one_day = timedelta(days=1)
     try:
+        # Only an end: the day before it. Only a start: up to now.
+        end_time = _as_utc(
+            dattim=local_end_time, default=now, error_message="end_time not valid"
+        )
         start_time = _as_utc(
             dattim=local_start_time,
-            default=now - one_day,
+            default=end_time - one_day,
             error_message="start_time not valid",
         )
-        end_time = _as_utc(
-            dattim=local_end_time,
-            default=start_time + one_day,
-            error_message="end_time not valid",
-        )
-    except HomeAssistantError:
-        LOGGER.exception("Error parsing start or end time.")
-        return {}
+    except HomeAssistantError as err:
+        # Told to the model so it can correct the call; an empty result read
+        # as "no recorded changes".
+        LOGGER.debug("get_entity_history: %s", err)
+        return {
+            "error": (
+                f"{err}: give times as %Y-%m-%dT%H:%M:%S local time, or leave "
+                "both out for the last 24 hours"
+            )
+        }
 
     threshold = dt_util.now() - timedelta(days=HISTORY_TOOL_PURGE_KEEP_DAYS)
 
@@ -2363,8 +2587,10 @@ async def get_entity_history(  # noqa: D417
             hass=hass, start_time=start_time, end_time=end_time, entity_ids=entity_ids
         )
 
+    period = (start_time, min(end_time, now))
+    note = _default_period_note(local_start_time, local_end_time, period)
     if not data:
-        return {}
+        return note
 
     for lst in data.values():
         for d in lst:
@@ -2376,8 +2602,41 @@ async def get_entity_history(  # noqa: D417
                 except (ValueError, TypeError):
                     pass
 
-    period = (start_time, min(end_time, now))
-    return {k: _filter_data(k, v, hass, period) for k, v in data.items()}
+    return {
+        **{k: _filter_data(k, v, hass, period) for k, v in data.items()},
+        **note,
+    }
+
+
+def _given_time(value: str | None) -> str | None:
+    """Return None for a time the model left blank or wrote as null."""
+    if value is None or value.strip().lower() in {"", "null", "none"}:
+        return None
+    return value
+
+
+def _default_period_note(
+    local_start_time: str | None,
+    local_end_time: str | None,
+    period: tuple[datetime, datetime],
+) -> dict[str, str]:
+    """
+    Return the note for a history call that named no period.
+
+    A question with no period ("how many times has the front door been
+    opened?") is answered for the last 24 hours, and the answer says so
+    (#1120): both times used to be required, and qwen3.8 skipped the tool.
+    """
+    if local_start_time is not None and local_end_time is not None:
+        return {}
+    start, end = (dt_util.as_local(t).strftime("%Y-%m-%d %H:%M") for t in period)
+    if local_start_time is None and local_end_time is None:
+        said = "No period was given, so this covers the last 24 hours"
+    elif local_start_time is None:
+        said = "No start time was given, so this covers the 24 hours before the end"
+    else:
+        said = "No end time was given, so this covers up to now"
+    return {"period_used": f"{said}: {start} to {end}."}
 
 
 ###
@@ -2467,6 +2726,225 @@ async def get_camera_last_events(  # noqa: D417
         allow_unicode=True,
         sort_keys=False,
     )
+
+
+# Captions a camera history read returns (#1253): 40 when one camera is asked
+# for, 15 per camera when all are, and at most 120 in all, so six cameras over
+# a week stay near 90 captions of at most 300 characters, about 7k tokens, and
+# a home with many cameras gets fewer per camera, not a longer result. A
+# camera with more captions in the period is thinned evenly across it, and the
+# result says so.
+CAMERA_HISTORY_MAX_PER_CAMERA = 40
+CAMERA_HISTORY_MAX_PER_CAMERA_ALL = 15
+CAMERA_HISTORY_MAX_TOTAL = 120
+CAMERA_HISTORY_CAPTION_MAX_CHARS = 300
+_CAMERA_HISTORY_TIMEOUT_SEC = 25
+NO_CAMERA_HISTORY_DATABASE = (
+    "Camera history is not available: no database is set up for this "
+    "integration, so no camera captions are stored. Tell the user, and that "
+    "camera history needs the Database to be set up in this integration."
+)
+
+
+@tool(parse_docstring=True)
+async def get_camera_history(  # noqa: D417, PLR0911
+    camera_name: str | None = None,
+    local_start_time: str | None = None,
+    local_end_time: str | None = None,
+    *,
+    config: Annotated[RunnableConfig, InjectedToolArg()],
+) -> str:
+    """
+    Get what the cameras saw over a period: stored video analysis captions.
+
+    Use this for questions about past camera activity, such as "what did the
+    cameras see this week?", "was anyone at the front door yesterday?" or
+    "summarize the driveway camera since Monday". For only the latest event
+    per camera use get_camera_last_events; to look at a camera right now use
+    get_and_analyze_camera_image. Captions are kept for 30 days.
+
+    Args:
+        camera_name: Optional camera name or entity ID (e.g. 'front door' or
+            'camera.front_door'). Leave out for all cameras.
+        local_start_time: Start of the period in "%Y-%m-%dT%H:%M:%S" local time.
+            Use the home's local wall-clock time and no UTC offset. Leave out
+            both times for the last 24 hours. Leave out only this one for a
+            period ending at a time: the 24 hours before it is used.
+        local_end_time: End of the period in "%Y-%m-%dT%H:%M:%S" local time.
+            Use the home's local wall-clock time and no UTC offset. Leave out
+            only this one for "since" a time: the period runs up to now.
+
+    Returns:
+        For each camera with captions in the period: captions_in_period, and
+        captions newest first, each with its local time and text. When a
+        camera had more captions than are shown, "shown" says how many are,
+        spread evenly across the period. "not_notified: true" marks a scene
+        that was seen and stored but sent no notification, usually because it
+        repeated an earlier one. "unknown_face: true" marks a scene where face
+        recognition saw someone it did not know. "period_used" gives the
+        period read; state it in the answer when it was not asked for.
+
+    """
+    if "configurable" not in config:
+        return ToolFailure("Configuration not found. Please check your setup.")
+    configurable = config["configurable"]
+    hass: HomeAssistant = configurable["hass"]
+    runtime_data = configurable.get("hga_runtime_data")
+    pool = getattr(runtime_data, "pool", None)
+    if pool is None:
+        return ToolFailure(NO_CAMERA_HISTORY_DATABASE)
+
+    camera_name = _given_time(camera_name)
+    camera_object_id: str | None = None
+    if camera_name is not None:
+        camera_entity_id = _resolve_camera_entity_id(hass, camera_name)
+        if camera_entity_id is None:
+            return ToolFailure(
+                f"Camera '{camera_name}' was not found. Available cameras: "
+                f"{_available_camera_names(hass)}"
+            )
+        camera_object_id = camera_entity_id.removeprefix("camera.")
+
+    local_start_time = _given_time(local_start_time)
+    local_end_time = _given_time(local_end_time)
+    now = dt_util.utcnow()
+    try:
+        end_time = _as_utc(
+            dattim=local_end_time, default=now, error_message="end_time not valid"
+        )
+        start_time = _as_utc(
+            dattim=local_start_time,
+            default=end_time - timedelta(days=1),
+            error_message="start_time not valid",
+        )
+    except HomeAssistantError as err:
+        return ToolFailure(
+            f"{err}: give times as %Y-%m-%dT%H:%M:%S local time, or leave "
+            "both out for the last 24 hours"
+        )
+    # Nothing is stored ahead of now: the period read, and reported, ends here.
+    end_time = min(end_time, now)
+    if start_time >= end_time:
+        return ToolFailure(
+            "The start time must be before the end time, and before now."
+        )
+
+    per_camera = (
+        CAMERA_HISTORY_MAX_PER_CAMERA
+        if camera_object_id is not None
+        else CAMERA_HISTORY_MAX_PER_CAMERA_ALL
+    )
+    try:
+        async with asyncio.timeout(_CAMERA_HISTORY_TIMEOUT_SEC):
+            rows = await async_caption_history(
+                pool,
+                since=start_time,
+                until=end_time,
+                cap=per_camera,
+                camera=camera_object_id,
+            )
+    except (TimeoutError, psycopg.Error) as err:
+        LOGGER.warning("Could not read camera history: %s", err)
+        return ToolFailure(
+            "Camera history could not be read from the database just now. "
+            "Tell the user, and to try again shortly."
+        )
+
+    period = (start_time, end_time)
+    result: dict[str, Any] = {}
+    note = _default_period_note(local_start_time, local_end_time, period)
+    if not note:
+        start, end = (dt_util.as_local(t).strftime("%Y-%m-%d %H:%M") for t in period)
+        note = {"period_used": f"{start} to {end}."}
+    result.update(note)
+    if start_time < now - timedelta(days=CAPTION_RETENTION_DAYS):
+        result["retention_note"] = (
+            f"Captions are kept for {CAPTION_RETENTION_DAYS} days, so the "
+            "start of this period is no longer stored."
+        )
+    result["cameras"] = _camera_history_entries(hass, rows)
+    if not rows:
+        video_off = (
+            configurable.get("options", {}).get(CONF_VIDEO_ANALYZER_MODE) == "disable"
+        )
+        result["cameras"] = (
+            "No camera captions are stored for this period. Video analysis "
+            "is turned off in this integration, so new camera activity is "
+            "not recorded."
+            if video_off
+            else "No camera captions are stored for this period."
+        )
+    return yaml.dump(
+        {"camera_history": result},
+        default_flow_style=False,
+        allow_unicode=True,
+        sort_keys=False,
+    )
+
+
+def _camera_history_entries(
+    hass: HomeAssistant, rows: list[Any]
+) -> list[dict[str, Any]]:
+    """Group caption rows by camera into what get_camera_history returns."""
+    entries: dict[str, dict[str, Any]] = {}
+    captions: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        camera_entity_id = f"camera.{row['camera']}"
+        if camera_entity_id not in entries:
+            entry: dict[str, Any] = {"camera_entity_id": camera_entity_id}
+            area = camera_area_name(hass, camera_entity_id)
+            if area:
+                entry["area"] = area
+            entry["captions_in_period"] = int(row["total"])
+            entries[camera_entity_id] = entry
+            captions[camera_entity_id] = []
+        caption: dict[str, Any] = {
+            "time": _caption_seen_at(row).strftime("%Y-%m-%d %H:%M"),
+            "caption": _clip_text(
+                str(row["content"] or "").strip(), CAMERA_HISTORY_CAPTION_MAX_CHARS
+            ),
+        }
+        # Captions stored before the flag existed count as notified.
+        if row["notified"] is False:
+            caption["not_notified"] = True
+        if row["unknown_person"] is True:
+            caption["unknown_face"] = True
+        captions[camera_entity_id].append(caption)
+    # The per-camera cap is applied in the database; the total one here, as
+    # the number of cameras with captions is known only now.
+    share = max(1, CAMERA_HISTORY_MAX_TOTAL // max(1, len(entries)))
+    for camera_entity_id, entry in entries.items():
+        shown = _spread(captions[camera_entity_id], share)
+        if len(shown) < entry["captions_in_period"]:
+            entry["shown"] = len(shown)
+        entry["captions"] = shown
+    return list(entries.values())
+
+
+def _caption_seen_at(row: Any) -> datetime:
+    """
+    Return the local time a caption's first frame was captured.
+
+    The caption is keyed by its first snapshot's name, which carries the
+    local capture time (snapshot_YYYYMMDD_HHMMSS); it is stored only after
+    the batch is analyzed, up to minutes later. A key in another form falls
+    back to when the caption was stored.
+    """
+    key = str(row.get("key") or "")
+    try:
+        return dt_util.as_local(dt_util.utc_from_timestamp(epoch_from_path(Path(key))))
+    except (ValueError, IndexError):
+        return dt_util.as_local(row["created_at"])
+
+
+def _spread(items: list[Any], limit: int) -> list[Any]:
+    """Keep at most *limit* items, evenly spaced, the first always among them."""
+    if len(items) <= limit:
+        return items
+    if limit == 1:
+        return items[:1]
+    last = len(items) - 1
+    return [items[round(i * last / (limit - 1))] for i in range(limit)]
 
 
 def _clip_text(text: str, limit: int) -> str:

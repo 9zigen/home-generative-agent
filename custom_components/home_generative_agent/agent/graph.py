@@ -62,6 +62,7 @@ from custom_components.home_generative_agent.const import (
     CONF_SCHEMA_FIRST_YAML,
     CONF_TOOL_RELEVANCE_THRESHOLD,
     CONF_TOOL_RETRIEVAL_LIMIT,
+    DELAYED_COMMAND_REGEX,
     EMBEDDING_MODEL_PROMPT_TEMPLATE,
     MAX_AFFIRMATIVE_FOLLOW_UP_WORDS,
     MAX_REFERENTIAL_FOLLOW_UP_WORDS,
@@ -80,6 +81,7 @@ from custom_components.home_generative_agent.const import (
     SUMMARIZATION_SYSTEM_PROMPT,
     SUMMARY_COMPACT_ABOVE_CHARS,
     SUMMARY_COMPACT_MIN_CHARS,
+    SUMMARY_PROMPT_MAX_CHARS,
     TOOL_CALL_ERROR_TEMPLATE,
     TOOL_CALL_TRANSIENT_ERROR_TEMPLATE,
     TOOL_INCLUSIONS_MAX_PER_TURN,
@@ -89,8 +91,11 @@ from ..core.fallback import (  # noqa: TID252
     DROPPABLE_SAMPLING_PARAMS,
     EmbeddingsUnavailableError,
     FallbackChatModel,
+    ProviderRefusedError,
     ainvoke_dropping_unsupported_params,
+    echoes_request_headers,
     unsupported_sampling_param_in_chain,
+    with_member_configurable,
 )
 from ..core.memories import (  # noqa: TID252
     MEMORY_DATES_NOTE,
@@ -120,11 +125,15 @@ from .helpers import (
     PIN_AWAITING_USER_REPLY,
     PIN_REFUSAL_ENDS_TURN,
     REMOTE_TOOL,
+    START_TIMER_INTENT,
+    START_TIMER_TOOL,
     PinReply,
     active_llm_api_ids,
     base_tool_name,
+    command_sets_its_own_delay,
     declared_domains,
     declared_intent_service_calls,
+    delayed_command_text,
     drop_empty_args,
     entity_domain,
     format_tool,
@@ -132,6 +141,7 @@ from .helpers import (
     intent_target_states,
     is_actuating_intent,
     is_actuation_tool,
+    is_builtin_timer_tool,
     is_device_intent,
     is_intent_tool,
     is_on_off_intent,
@@ -156,6 +166,7 @@ from .helpers import (
     runs_a_command_later,
     sanitize_tool_args,
     sanitize_tool_text,
+    script_reported_failure,
     thread_has_pending_action,
     tool_call_data,
     tool_exclusions,
@@ -165,6 +176,7 @@ from .helpers import (
 from .indirect_pin import (
     BUILTIN_INTENT,
     CALL_ACTION_TOOL,
+    NOT_AN_INTENT,
     OTHER_INTENT,
     RUN_SERVICES,
     SCENE_DOMAIN,
@@ -203,6 +215,12 @@ from .rule_entities import expand_critical_rules
 from .template_actions import entities_of
 from .token_counter import count_tokens_cross_provider
 from .tool_failure import TOOL_REFUSAL_KWARG, ToolFailure, is_tool_refusal
+from .tools import (
+    ALARM_TOOL,
+    SCREENED_ALARM_CALL,
+    held_alarm_args,
+    resolve_alarm_call,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -225,6 +243,13 @@ _LC_TOOL_TIMEOUT_S: float = 30.0
 # can take tens of seconds.  Set high enough to cover gate wait + prefill +
 # generation for typical conversation history lengths.
 _LLM_INVOKE_TIMEOUT_S: float = 180.0
+
+# Maximum seconds to wait for the summarization model. The summary step runs at
+# the end of a turn the agent has already answered and makes one request, so a
+# hung model holds up that answer (and the conversation's next turn) for this
+# long (#1132). Long enough that a primary with a fallback, which gets half,
+# can still load a local model first.
+_SUMMARY_INVOKE_TIMEOUT_S: float = 120.0
 
 _PIN_LOOKBACK = 20  # messages to scan for an unresolved requires_pin
 # Marks the result of a protected request that was not held for a PIN
@@ -256,6 +281,10 @@ class State(MessagesState):
     # and pays for one embedding, not one per call. Reset per turn by the
     # conversation entity; keyed so a stale entry can never be reused.
     turn_memories: NotRequired[dict[str, str]]
+    # Turns in a row whose summary request failed in transport, its trimmed
+    # messages kept for the next turn to try again (#1131). Not given in a
+    # turn's input, so the checkpoint's count carries over.
+    summary_failed_turns: NotRequired[int]
 
 
 def _determine_model_name(provider: str, opts: dict[str, Any]) -> str:
@@ -653,6 +682,124 @@ def _critical_action_guard(  # noqa: PLR0913
     )
 
 
+async def _alarm_prechecks(
+    tool_name: str,
+    tool_args: dict[str, Any],
+    ctx: ToolExecutionContext,
+    tool_call: dict[str, Any],
+) -> ToolMessage | None:
+    """Return why an `alarm_control` call does not run now, if it does not."""
+    precheck = await _precheck_alarm_open_entries(
+        tool_name=tool_name, tool_args=tool_args, ctx=ctx, tool_call=tool_call
+    )
+    if precheck is not None or tool_name.lower() != ALARM_TOOL:
+        return precheck
+    return _alarm_tool_guard(tool_args, ctx, tool_call)
+
+
+def _alarm_tool_guard(
+    tool_args: dict[str, Any],
+    ctx: ToolExecutionContext,
+    tool_call: dict[str, Any],
+) -> ToolMessage | None:
+    """
+    Ask for the PIN when an `alarm_control` call is one the rules hold (#1206).
+
+    The tool is this integration's own, so it never went through the check
+    Home Assistant's tools get: a panel that takes no code was disarmed with
+    no PIN (#1055), and a template panel's actions were not screened (#780).
+    The call is read as the service call it makes on the panel it resolves
+    to, and held that way, so the PIN runs what its line named.
+    """
+    if not ctx.pin_enabled:
+        return None
+    try:
+        call = resolve_alarm_call(ctx.hass, tool_args)
+    except HomeAssistantError:
+        # No code, no panel or an unknown state: the tool refuses it with
+        # the same error, and nothing runs.
+        return None
+    held = _critical_action_guard(
+        ALARM_TOOL,
+        held_alarm_args(call),
+        ctx,
+        tool_call,
+        args_kind=NOT_AN_INTENT,
+        # This integration's own tool: the PIN reply's turn offers it again
+        # from here, not a namesake another API has.
+        origin=ToolOrigin(api_id="hga_local"),
+    )
+    if held is None:
+        # The tool runs this call, not one it resolves again: this task runs
+        # one tool call, and the tool's task starts with this context.
+        SCREENED_ALARM_CALL.set(call)
+    return held
+
+
+_NESTED_DELAY_REFUSAL = (
+    "The command {command!r} still names its own delay. When the timer ends, "
+    "Home Assistant would start another timer and act only after twice the "
+    "wait. Call {tool} again with only the action in conversation_command "
+    "(for example 'Unlock the front door'), and the delay in hours, minutes "
+    "or seconds."
+)
+
+
+def _request_language_and_device(
+    ha_llm_api: Any, tool_name: str
+) -> tuple[str | None, str | None]:
+    """Return the language and device of the API the tool is routed to."""
+    apis = getattr(ha_llm_api, "apis", None) or {}
+    routed = (getattr(ha_llm_api, "routing_map", None) or {}).get(tool_name)
+    for api in ([apis[routed]] if routed in apis else []) + list(apis.values()):
+        llm_context = getattr(api, "llm_context", None)
+        if llm_context is not None:
+            return llm_context.language, llm_context.device_id
+    return None, None
+
+
+async def _nested_delay_refusal(
+    tool_name: str,
+    tool_args: dict[str, Any],
+    ctx: ToolExecutionContext,
+    tool_call: dict[str, Any],
+) -> ToolMessage | None:
+    """
+    Refuse a delayed command whose command names its delay again.
+
+    Before the PIN is asked for, so the user never approves a line that would
+    run late, and the model can call again at once with the delay taken out.
+    A remote Home Assistant's command runs on its own agent, which cannot be
+    read from here, so it is left to the PIN gate. Only the timer: the reply
+    names its arguments, and Home Assistant 2026.12's scheduled command takes
+    others.
+    """
+    if (
+        not is_builtin_timer_tool(tool_name)
+        or not runs_a_command_later(tool_name, tool_args)
+        or ctx.hass is None
+    ):
+        return None
+    origin = tool_origin(getattr(ctx, "ha_llm_api", None), tool_name)
+    if origin.remote or origin.ambiguous:
+        return None
+    command = delayed_command_text(tool_name, tool_args)
+    language, device_id = _request_language_and_device(ctx.ha_llm_api, tool_name)
+    if not await command_sets_its_own_delay(
+        ctx.hass, command, language=language, device_id=device_id
+    ):
+        return None
+    LOGGER.info("Refused %s: its command names its own delay", tool_name)
+    return _make_tool_error(
+        _NESTED_DELAY_REFUSAL.format(
+            command=sanitize_tool_text(command, limit=200),
+            tool=tool_name,
+        ),
+        tool_name,
+        tool_call.get("id") or "",
+    )
+
+
 async def _run_ha_tool(
     tool_name: str,
     tool_args: dict[str, Any],
@@ -660,6 +807,9 @@ async def _run_ha_tool(
     tool_call: dict[str, Any],
 ) -> ToolMessage:
     """Normalize arguments and execute an HA tool call."""
+    nested = await _nested_delay_refusal(tool_name, tool_args, ctx, tool_call)
+    if nested is not None:
+        return nested
     redirect, prepared_args = _prepare_tool_args(tool_name, tool_args, ctx, tool_call)
     if redirect:
         return redirect
@@ -1798,6 +1948,56 @@ async def _append_turn_on_tool(  # noqa: PLR0913
     if fetched is None:
         return candidates
     return [*candidates, fetched]
+
+
+def _query_wants_delayed_command(query: str) -> bool:
+    """Return True when the query asks for something to happen after a delay."""
+    return bool(re.search(DELAYED_COMMAND_REGEX, query[:_MAX_INTENT_SCAN_CHARS]))
+
+
+async def _append_timer_tool(
+    candidates: list[RawTool],
+    store: BaseStore,
+    config: RunnableConfig,
+    query: str,
+    live_tool_ids: set[tuple[str, str]] | None,
+) -> list[RawTool]:
+    """
+    Bind HassStartTimer on a request to act after a delay.
+
+    Home Assistant runs "lock the garage door in 30 seconds" as a timer given
+    the command. The timer's description ("Starts a new timer") shares no
+    words with the command, so the device tools took every actuation slot.
+    Field test 2026-11-27: the model called the timer tool it remembered from
+    an earlier turn, the call was rejected as not retrieved, and it offered to
+    lock the door at once instead. Appended outside the limit like
+    ``add_automation``. Only this house's, and only when it is live: Home
+    Assistant offers it to timer-capable satellites alone. The PIN gate holds
+    the call whatever its command (`runs_a_command_later`).
+    """
+    remote_ids = _remote_ids(config)
+    if not _query_wants_delayed_command(query) or _has_local_tool(
+        candidates, remote_ids, is_builtin_timer_tool
+    ):
+        return candidates
+    # Only the timer's own spelling counts: an intent script named
+    # HassStartTimer is another tool, and excluding it leaves the timer.
+    excluded_names = tool_exclusions(config.get("configurable", {}).get("options", {}))
+    excluded_apis = {
+        api_id
+        for api_id, names in excluded_names.items()
+        if any(is_builtin_timer_tool(n) for n in names)
+    }
+    allowed = _get_allowed_api_ids(config) - excluded_apis - remote_ids
+    fetched = None
+    # The namespaced name first: a bare lookup also matches an intent script's
+    # tool of that base name. The bare one is the timer before 2026.9.
+    for name in (START_TIMER_TOOL, START_TIMER_INTENT):
+        fetched = await _get_tool_by_name(store, config, name, allowed, live_tool_ids)
+        if fetched is not None and is_builtin_timer_tool(fetched["name"]):
+            break
+        fetched = None
+    return candidates if fetched is None else [*candidates, fetched]
 
 
 # At most this many of the previous turn's tools are kept bound (#920).
@@ -3254,6 +3454,12 @@ async def _append_included_tools(
     fail-open (``live_tool_ids`` is None) ``_get_tool_by_name`` reads the raw
     index, which is never pruned on exclusion — and a security control must
     not depend on an optional filter being wired.
+
+    The check runs twice: on the stored name, to skip the fetch, and on the
+    fetched tool's own name. A stored bare ``HassTurnOff`` resolves by base
+    name to ``intent__HassTurnOff``, and an exclusion stored under that
+    namespaced name does not match the bare one (``is_tool_excluded`` never
+    strips a namespaced exclusion).
     """
     opts = config.get("configurable", {}).get("options", {})
     allowed_api_ids = _get_allowed_api_ids(config)
@@ -3314,9 +3520,17 @@ async def _append_included_tools(
                 api_id,
             )
             continue
-        all_candidates.append(fetched)
+        if is_tool_excluded(fetched["name"], excluded_names.get(fetched["api_id"], ())):
+            continue
+        # Record the fetched name too: with ``HassTurnOff`` and
+        # ``intent__HassTurnOff`` both ticked, both resolve to the same tool.
+        fetched_key = (fetched["api_id"], fetched["name"])
+        if fetched_key not in bound:
+            all_candidates.append(fetched)
         bound_api_by_name[name] = api_id
         bound.add((api_id, name))
+        bound_api_by_name[fetched["name"]] = fetched["api_id"]
+        bound.add(fetched_key)
     return all_candidates
 
 
@@ -3573,6 +3787,11 @@ async def _retrieve_tools(  # noqa: PLR0915
         live_tool_ids,
     )
 
+    # 3h2. Bind the timer tool on a request to act after a delay.
+    all_candidates = await _append_timer_tool(
+        all_candidates, store, config, query, live_tool_ids
+    )
+
     # 3i. Bind HassTurnOn and HassTurnOff together. After 3e, so an
     # always-included one gets its partner too; it dedupes by (api, name).
     all_candidates = await _append_on_off_partners(
@@ -3711,23 +3930,25 @@ async def _invoke_model(
     config: RunnableConfig,
     *,
     drop_unsupported: bool = True,
+    timeout_s: float | None = None,
 ) -> Any:
     """Invoke a chat model, wrapping non-HA exceptions as HomeAssistantError."""
+    limit = _LLM_INVOKE_TIMEOUT_S if timeout_s is None else timeout_s
     # A fallback chain resolves to no concrete model here and shapes the
     # system message per member itself (FallbackChatModel.ainvoke).
     messages = adapt_system_message_for_model(model, messages)
     try:
         # The budget lets a fallback chain split the time between providers,
         # so a hung primary still leaves the fallback time to answer (#828).
-        with model_call_budget(_LLM_INVOKE_TIMEOUT_S):
-            async with asyncio.timeout(_LLM_INVOKE_TIMEOUT_S):
+        with model_call_budget(limit):
+            async with asyncio.timeout(limit):
                 if drop_unsupported:
                     return await ainvoke_dropping_unsupported_params(
                         model, messages, config
                     )
                 return await model.ainvoke(messages, config)
     except TimeoutError:
-        msg = f"Model invocation timed out after {_LLM_INVOKE_TIMEOUT_S}s."
+        msg = f"Model invocation timed out after {limit:.0f} s."
         raise HomeAssistantError(msg) from None
     except HomeAssistantError:
         raise
@@ -3743,8 +3964,6 @@ async def _invoke_chat_model_with_sampling_rebind(  # noqa: PLR0913
     messages: list[AnyMessage],
     config: RunnableConfig,
     selected_tools: list[Any],
-    *,
-    disable_reasoning: bool,
 ) -> Any:
     """
     Invoke the (possibly tool-bound) chat model, rebinding on sampling 400s.
@@ -3778,7 +3997,6 @@ async def _invoke_chat_model_with_sampling_rebind(  # noqa: PLR0913
                     _bind_model_tools,
                     stripped,
                     selected_tools,
-                    disable_reasoning=disable_reasoning,
                 )
             )
         return await _invoke_model(stripped, messages, config, drop_unsupported=False)
@@ -3844,8 +4062,6 @@ async def _invoke_chat_model_with_schema_recovery(  # noqa: PLR0913
     messages: list[AnyMessage],
     config: RunnableConfig,
     selected_tools: list[Any],
-    *,
-    disable_reasoning: bool,
 ) -> Any:
     """
     Invoke the chat model, dropping tools whose schema the provider rejects.
@@ -3874,7 +4090,6 @@ async def _invoke_chat_model_with_schema_recovery(  # noqa: PLR0913
                 messages,
                 config,
                 tools,
-                disable_reasoning=disable_reasoning,
             )
         except HomeAssistantError as err:
             index = _rejected_tool_index(err)
@@ -3904,7 +4119,6 @@ async def _invoke_chat_model_with_schema_recovery(  # noqa: PLR0913
                         _bind_model_tools,
                         base_model,
                         tools,
-                        disable_reasoning=disable_reasoning,
                     )
                 )
                 if tools
@@ -3912,12 +4126,35 @@ async def _invoke_chat_model_with_schema_recovery(  # noqa: PLR0913
             )
 
 
-def _bind_model_tools(
-    model: Any, selected_tools: list[Any], *, disable_reasoning: bool
-) -> Any:
-    """Bind tools to a model in a worker thread."""
-    if disable_reasoning:
-        model = model.with_config(config={"configurable": {"reasoning": False}})
+def _thinking_on(model: Any) -> bool:
+    """Return whether a model's bound config turns thinking on."""
+    config = getattr(model, "config", None)
+    configurable = config.get("configurable") if isinstance(config, dict) else None
+    return isinstance(configurable, dict) and bool(configurable.get("reasoning"))
+
+
+def _reasoning_off_if_set(model: Any, _deployment: str) -> dict[str, Any]:
+    """Return reasoning off for a model whose bound config turns thinking on."""
+    return {"reasoning": False} if _thinking_on(model) else {}
+
+
+def _bind_model_tools(model: Any, selected_tools: list[Any]) -> Any:
+    """
+    Bind tools to a model in a worker thread, with thinking off.
+
+    Qwen3's <think> tokens interleave with tool-call JSON and break Ollama's
+    qwen3.go parser ("invalid character 'g' looking for beginning of value"),
+    so every member that thinks gets thinking off for the turn, whatever the
+    primary's own setting. A member without a thinking setting gets none:
+    some Ollama builds reject one on a model that cannot think (#473).
+    """
+    members = (
+        [member for member, *_ in model.chain]
+        if isinstance(model, FallbackChatModel)
+        else [model]
+    )
+    if any(_thinking_on(member) for member in members):
+        model = with_member_configurable(model, _reasoning_off_if_set, "")
     if isinstance(model, FallbackChatModel):
         return model.bind_tools(
             selected_tools, tools_for_member=_tools_for_chain_member
@@ -4063,7 +4300,9 @@ _RESULT_FAILURE_KEYS = ("error", "warning", "failure", "partial_failure")
 
 def _result_succeeded(msg: ToolMessage) -> bool:
     """Return True when a tool result says nothing failed or is still held."""
-    if msg.status == "error":
+    # A script that says it failed is not "Done.", and partly acted below,
+    # so no "try again" either (#1097).
+    if msg.status == "error" or script_reported_failure(msg.content) is not None:
         return False
     if not isinstance(msg.content, str):
         return True
@@ -4105,6 +4344,9 @@ def _result_partly_acted(msg: ToolMessage) -> bool:
         # not "Done.", and not "try again", which would install a second.
         if msg.content.startswith(AUTOMATION_ADDED_PREFIX):
             return AUTOMATION_PUSHES_LEFT_ORDINARY in msg.content
+    if script_reported_failure(msg.content) is not None:
+        # It may have acted before it failed (#1097).
+        return True
     data = loads_or_none(msg.content) if isinstance(msg.content, str) else None
     return isinstance(data, dict) and bool(data.get("partial_failure"))
 
@@ -4216,7 +4458,8 @@ async def _call_model(
         conf["prompt"],
         conf.get("prompt_volatile", ""),
         memories,
-        state.get("summary", ""),
+        # Notes waiting to be shortened may be longer than this.
+        _newest_notes(state.get("summary", ""), SUMMARY_PROMPT_MAX_CHARS),
     )
 
     # Model input = System + current messages.
@@ -4231,17 +4474,12 @@ async def _call_model(
     # Bind retrieved tools
     base_model = model
     selected_tools = state.get("selected_tools", [])
-    disable_reasoning = bool(chat_model_options.get("reasoning"))
     if selected_tools:
-        # Disable reasoning/thinking before binding tools: Qwen3's <think> tokens
-        # interleave with tool call JSON output and break Ollama's qwen3.go parser
-        # (ResponseError: "invalid character 'g' looking for beginning of value").
         model = await hass.async_add_executor_job(
             partial(
                 _bind_model_tools,
                 model,
                 selected_tools,
-                disable_reasoning=disable_reasoning,
             )
         )
 
@@ -4258,7 +4496,6 @@ async def _call_model(
         _mark_ended_pin_requests(trimmed_messages, conf.get("pending_actions", {})),
         config,
         selected_tools,
-        disable_reasoning=disable_reasoning,
     )
     LOGGER.debug("Raw chat model response: %s", raw_response)
 
@@ -4413,7 +4650,9 @@ async def _ask_summarization_model(config: RunnableConfig, request: str) -> str:
     ]
     model = config.get("configurable", {})["summarization_model"]
     LOGGER.debug("Summary messages: %s", messages)
-    raw_response = await _invoke_model(model, messages, {})
+    raw_response = await _invoke_model(
+        model, messages, {}, timeout_s=_SUMMARY_INVOKE_TIMEOUT_S
+    )
     LOGGER.debug("Raw summary response: %s", raw_response)
     # Keep the summary's own line breaks; it is fed back into the prompt. A
     # model that is not available answers with a str, which has no content.
@@ -4439,25 +4678,117 @@ def _newest_notes(summary: str, limit: int) -> str:
     return tail
 
 
-async def _compact_summary(config: RunnableConfig, summary: str) -> str:
+# A failed summary request is tried again on the next turn, its trimmed
+# messages kept in state meanwhile (#1131), while both limits hold: they
+# bound the history and the request that finally goes through. Past them the
+# messages go without notes.
+_SUMMARY_RETRY_MAX_TURNS = 10
+_SUMMARY_RETRY_MAX_MESSAGES = 40
+
+
+def _summary_error_text(err: BaseException) -> str:
+    """Return the error's text, or its type alone if it may quote an API key."""
+    if echoes_request_headers(err):
+        return type(err).__name__
+    return str(err).rstrip(".") or type(err).__name__
+
+
+def _is_a_bug(err: BaseException) -> bool:
     """
-    Return the notes shortened by the model once they are too long.
+    Return True for an error that is not the model's: a bug in this code.
+
+    _invoke_model raises every model failure as a HomeAssistantError. A
+    header-echoing error is never a bug and must not reach a traceback.
+    """
+    return not isinstance(err, HomeAssistantError) and not echoes_request_headers(err)
+
+
+def _after_failed_summary(
+    err: Exception,
+    summary: str,
+    msgs_to_remove: list[AnyMessage],
+    failed_turns: int,
+) -> dict[str, Any]:
+    """Return the state update after the request for notes raised *err*."""
+    removals = [RemoveMessage(id=m.id) for m in msgs_to_remove if m.id is not None]
+    dropped = {"summary": summary, "messages": removals, "summary_failed_turns": 0}
+    if _is_a_bug(err):
+        # Trying again would fail the same way.
+        LOGGER.error(
+            "Summarizing the conversation failed; the %d trimmed messages are "
+            "dropped without notes.",
+            len(msgs_to_remove),
+            exc_info=err,
+        )
+        return dropped
+    reason = _summary_error_text(err)
+    if (
+        failed_turns < _SUMMARY_RETRY_MAX_TURNS
+        and len(msgs_to_remove) <= _SUMMARY_RETRY_MAX_MESSAGES
+    ):
+        # Which failures pass cannot be told from the error: a fallback chain
+        # whose members all failed raises one without its cause. The messages
+        # stay, and the next turn trims them again and asks once more. A
+        # chain that refused at once (its providers stalled or held out by
+        # their breakers) uses no turn: quick turns in an outage would spend
+        # them all in a minute, and the message limit still holds.
+        refused = isinstance(err, ProviderRefusedError)
+        LOGGER.warning(
+            "Summarizing the conversation failed: %s; the %d trimmed messages "
+            "are kept to summarize on the next turn.",
+            reason,
+            len(msgs_to_remove),
+        )
+        return {
+            "summary": summary,
+            "summary_failed_turns": failed_turns + (0 if refused else 1),
+        }
+    LOGGER.warning(
+        "Summarizing the conversation failed: %s; the %d trimmed messages are "
+        "dropped without notes.",
+        reason,
+        len(msgs_to_remove),
+    )
+    return dropped
+
+
+async def _compact_summary(
+    config: RunnableConfig, summary: str, waiting: int, failed_turns: int
+) -> dict[str, Any]:
+    """
+    Return the state update for notes that have grown too long.
 
     The only request that lets a model rewrite the notes, so its reply is
     used only if it is shorter and not so short that it must have left most
-    of them out (a refusal, or the newest notes alone). Otherwise, and when
-    the request fails, the notes lose their oldest part instead: the summary
-    cannot grow without bound, and a failure here does not fail the turn.
+    of them out (a refusal, or the newest notes alone). Otherwise the notes
+    lose their oldest part instead, so they cannot grow without bound. When
+    the model fails they are kept to shorten on the next turn, for as long as
+    a failed request for notes would be. *waiting* trimmed messages stay in
+    the history meanwhile. A failure here does not fail the turn.
     """
-    if len(summary) <= SUMMARY_COMPACT_ABOVE_CHARS:
-        return summary
     try:
         shorter = await _ask_summarization_model(
             config,
             SUMMARIZATION_COMPACT_PROMPT.format(summary=_summary_request_text(summary)),
         )
-    except HomeAssistantError as err:
-        LOGGER.warning("Shortening the conversation summary failed: %s", err)
+    except Exception as err:
+        # Runs after the turn was answered: no failure here may fail it.
+        is_a_bug = _is_a_bug(err)
+        LOGGER.warning(
+            "Shortening the conversation summary failed: %s",
+            _summary_error_text(err),
+            exc_info=err if is_a_bug else None,
+        )
+        if (
+            not is_a_bug
+            and failed_turns < _SUMMARY_RETRY_MAX_TURNS
+            and waiting <= _SUMMARY_RETRY_MAX_MESSAGES
+        ):
+            refused = isinstance(err, ProviderRefusedError)
+            return {
+                "summary": summary,
+                "summary_failed_turns": failed_turns + (0 if refused else 1),
+            }
         shorter = ""
     if SUMMARY_COMPACT_MIN_CHARS <= len(shorter) < len(summary):
         summary = shorter
@@ -4468,7 +4799,10 @@ async def _compact_summary(config: RunnableConfig, summary: str) -> str:
             len(summary),
             len(shorter),
         )
-    return _newest_notes(summary, SUMMARY_COMPACT_ABOVE_CHARS)
+    return {
+        "summary": _newest_notes(summary, SUMMARY_COMPACT_ABOVE_CHARS),
+        "summary_failed_turns": 0,
+    }
 
 
 async def _summarize_and_remove_messages(
@@ -4481,20 +4815,38 @@ async def _summarize_and_remove_messages(
 
     summary = state.get("summary", "")
     msgs_to_remove = state.get("messages_to_remove", [])
+    if len(summary) > SUMMARY_COMPACT_ABOVE_CHARS:
+        # One request per turn (#1132): this one shortens the notes, and any
+        # trimmed messages stay for the next turn to trim again and summarize.
+        return await _compact_summary(
+            config,
+            summary,
+            len(msgs_to_remove),
+            state.get("summary_failed_turns", 0),
+        )
     if not msgs_to_remove:
-        return {"summary": summary}
+        # Nothing waits from a failed request either: its messages would be
+        # trimmed again.
+        return {"summary": summary, "summary_failed_turns": 0}
 
     transcript = _summary_transcript(msgs_to_remove)
     removals = [RemoveMessage(id=m.id) for m in msgs_to_remove if m.id is not None]
     if not transcript:
         # Nothing to add (messages with no text): no reason to ask a model.
-        return {"summary": summary, "messages": removals}
+        return {"summary": summary, "messages": removals, "summary_failed_turns": 0}
 
     # The model writes notes for these messages only. They are added after
     # the summary so far, which no reply can then leave out (#1048).
-    notes = await _ask_summarization_model(
-        config, SUMMARIZATION_PROMPT.format(transcript=transcript)
-    )
+    try:
+        notes = await _ask_summarization_model(
+            config, SUMMARIZATION_PROMPT.format(transcript=transcript)
+        )
+    except Exception as err:  # noqa: BLE001
+        # This runs after the turn was answered: no failure here may fail it
+        # (#1131). A cancel is not an Exception and still ends the turn.
+        return _after_failed_summary(
+            err, summary, msgs_to_remove, state.get("summary_failed_turns", 0)
+        )
     if not notes:
         # The messages still go, or the history would grow with every turn.
         LOGGER.warning(
@@ -4502,12 +4854,13 @@ async def _summarize_and_remove_messages(
             "summary without the %d messages it was asked to add.",
             len(msgs_to_remove),
         )
-        return {"summary": summary, "messages": removals}
+        return {"summary": summary, "messages": removals, "summary_failed_turns": 0}
 
     combined = f"{summary.rstrip()}\n{notes}" if summary.strip() else notes
     return {
-        "summary": await _compact_summary(config, combined),
+        "summary": combined,
         "messages": removals,
+        "summary_failed_turns": 0,
     }
 
 
@@ -4634,15 +4987,17 @@ def _is_critical_action(  # noqa: PLR0911, PLR0912, PLR0913
     ):
         return True
 
-    # Alarm panels already enforce their own code; never gate them with the
-    # generic PIN. Only when the call names that domain alone: with none, the
-    # first target being a panel says nothing of the rest.
+    # An alarm panel that asks for its own code is not gated with the generic
+    # PIN: only a template panel, below, and a rule naming the panel's service
+    # (the default one, for panels anyone can disarm without a code, #1055).
+    # Only when the call names that domain alone: with none, the first target
+    # being a panel says nothing of the rest.
     raw_domain = tool_args.get("domain")
     declared = raw_domain if isinstance(raw_domain, list) else [raw_domain]
     alarm_only = domain_given and {str(d).lower() for d in declared} == {
         "alarm_control_panel"
     }
-    if (alarm_only or base_tool_name(tool_name) == _ALARM_TOOL) and (
+    if (alarm_only or base_tool_name(tool_name) == ALARM_TOOL) and (
         _template_alarm_is_critical(tool_args, entities, critical_actions, hass)
     ):
         # A template panel runs its own arm and disarm actions, with no code of
@@ -4664,7 +5019,20 @@ def _is_critical_action(  # noqa: PLR0911, PLR0912, PLR0913
     ):
         return True
     if alarm_only:
-        return False
+        # Only a rule naming the panel's own service holds it: one for the
+        # panels anyone can disarm without a code (#1055). A target the gate
+        # cannot name may be such a panel.
+        unresolved = not entities or call_target_domains(tool_args)[1]
+        return any(
+            matches_critical_rule(
+                domain=_ALARM_DOMAIN,
+                service=service,
+                entity_ids=entities,
+                critical_actions=critical_actions,
+                unresolved_target=unresolved,
+            )
+            for service in (*names.bare_services, *names.bare_actions)
+        )
     given = declared if domain_given else []
     return any(
         _bare_service_is_critical(service, tool_args, given, critical_actions, hass)
@@ -4791,7 +5159,6 @@ def _named_service_is_critical(
     ) or service_runs_critical_action(hass, action, tool_args, critical_actions)
 
 
-_ALARM_TOOL = "alarm_control"
 _ALARM_DOMAIN = "alarm_control_panel"
 
 
@@ -5070,9 +5437,7 @@ async def _call_tools(
             state=state,
         )
 
-        precheck = await _precheck_alarm_open_entries(
-            tool_name=tool_name, tool_args=tool_args, ctx=ctx, tool_call=tool_call
-        )
+        precheck = await _alarm_prechecks(tool_name, tool_args, ctx, tool_call)
         if precheck:
             return precheck
 

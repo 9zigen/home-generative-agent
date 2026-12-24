@@ -30,11 +30,13 @@ from homeassistant.components.conversation import (
 )
 from homeassistant.components.conversation.models import AbstractConversationAgent
 from homeassistant.const import MATCH_ALL, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError, TemplateError, Unauthorized
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import intent, llm, template
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util import ulid
 from langchain_core.globals import set_debug, set_verbose
 from langchain_core.messages import (
@@ -106,6 +108,7 @@ from .agent.tools import (
     confirm_sensitive_action,
     forget_memory,
     get_and_analyze_camera_image,
+    get_camera_history,
     get_camera_last_events,
     get_entity_history,
     list_memories,
@@ -127,6 +130,7 @@ from .const import (
     CONF_STT_HALLUCINATION_PATTERNS,
     CONF_VOICE_TOOL_ACK,
     CONF_VOICE_TOOL_ACK_TIMING,
+    CONF_VOXPRINT_WAIT,
     CRITICAL_ACTION_PROMPT,
     DECLINE_FOLLOW_UPS,
     DEFAULT_STT_HALLUCINATION_EXACT_PATTERNS,
@@ -154,7 +158,6 @@ from .const import (
 )
 from .core.conversation_helpers import (
     _convert_schema_json_to_yaml,
-    _fix_entity_ids_in_text,
     _is_dashboard_request,
     _maybe_fix_dashboard_entities,
 )
@@ -165,8 +168,10 @@ from .core.fallback import (
     skipping_unreachable_providers,
 )
 from .core.memories import memory_user as memory_store_user
+from .core.openai_client import SEPARATED_REASONING_KWARG, THINKING_OFF_LS_PARAM
 from .core.pipeline_guard import async_check_pin_pipeline_conflict
 from .core.spoken_time import spoken_time
+from .core.subentry_resolver import held_local_features
 from .core.utils import (
     builds_differ,
     extract_final,
@@ -186,7 +191,8 @@ if TYPE_CHECKING:
     )
 
     from homeassistant.config_entries import ConfigEntry
-    from homeassistant.core import HomeAssistant
+    from homeassistant.core import Event, EventStateChangedData, HomeAssistant
+    from homeassistant.core import State as HAState
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
     from homeassistant.util.json import JsonObjectType
     from langchain_core.runnables import RunnableConfig
@@ -239,6 +245,36 @@ def _recommit_final_assistant_content(chat_log: conversation.ChatLog) -> None:
     ):
         _final_content = cast("conversation.AssistantContent", chat_log.content.pop())
         chat_log.async_add_assistant_content_without_tools(_final_content)
+
+
+def _no_chat_model_message(entry: ConfigEntry, *, has_provider: bool) -> str:
+    """
+    Say why the Conversation model cannot answer, and what to change.
+
+    *has_provider* is whether a provider serves the Conversation feature; one
+    can exist and not serve it (#1216).
+    """
+    if not any(
+        subentry.subentry_type == SUBENTRY_TYPE_MODEL_PROVIDER
+        for subentry in entry.subentries.values()
+    ):
+        return (
+            "This integration isn't configured with a model provider. "
+            "Go to Settings -> Devices & Services -> Home Generative Agent -> "
+            "Add Model Provider."
+        )
+    if has_provider:
+        return (
+            "This model doesn't support tool calling. "
+            "Choose a compatible model or provider."
+        )
+    msg = (
+        "The Conversation feature is stopped because it has no model provider "
+        "it can use. Choose one for it in the Home Generative Agent settings."
+    )
+    if "chat" in held_local_features(entry):
+        msg += " Home Assistant's Repairs page has the details."
+    return msg
 
 
 def _streaming_failure_content(stream_error: Exception | None) -> str:
@@ -862,6 +898,53 @@ _THINK_CLOSE = "</think>"
 # after a character whose lowercase is longer (Turkish "İ" becomes two).
 _THINK_OPEN_RE = re.compile(re.escape(_THINK_OPEN), re.IGNORECASE)
 _THINK_CLOSE_RE = re.compile(re.escape(_THINK_CLOSE), re.IGNORECASE)
+# Qwen3-family models, which can write a short draft, then a stray </think>,
+# then the answer, even with thinking off (#1017: qwen3.8 on Ollama, 1 turn in
+# 5). Each of their turns is held this many characters, so a draft that ends in
+# the tag is dropped before a voice satellite reads it (#1019). Qwen3's
+# instruct and coder variants do not think.
+_STRAY_CLOSE_MODEL_RE = re.compile(r"qwen3|qwq|deepseek-r1", re.IGNORECASE)
+_NON_REASONING_VARIANT_RE = re.compile(r"instruct|coder", re.IGNORECASE)
+_SHORT_HOLD_CHARS = 300
+# Models whose template opens <think> in the prompt: QwQ, DeepSeek-R1 and the
+# Qwen3 "Thinking" models. An OpenAI-compatible server with no reasoning
+# parser streams all their reasoning, then a bare </think>, so a turn of
+# theirs is held until that tag, or until the turn ends (#1019).
+_PROMPT_OPENED_MODEL_RE = re.compile(r"qwq|deepseek-r1|thinking", re.IGNORECASE)
+_HOLD_SHORT = "short"
+_HOLD_FULL = "full"
+
+
+def _think_hold(metadata: Mapping[str, Any]) -> str | None:
+    """
+    Return how a model turn's text is held for a bare ``</think>``, or None.
+
+    Read from the model call's LangSmith metadata. The full hold is only for
+    a model off Ollama (HGA sets Ollama's thinking and Ollama keeps reasoning
+    out of the reply) whose thinking HGA did not turn off; a server that
+    sends reasoning in a field of its own lifts it at its first chunk
+    (CompatibleChatOpenAI).
+    """
+    model = metadata.get("ls_model_name")
+    if not isinstance(model, str) or _NON_REASONING_VARIANT_RE.search(model):
+        return None
+    if (
+        metadata.get("ls_provider") != "ollama"
+        and not metadata.get(THINKING_OFF_LS_PARAM)
+        and _PROMPT_OPENED_MODEL_RE.search(model)
+    ):
+        return _HOLD_FULL
+    if _STRAY_CLOSE_MODEL_RE.search(model):
+        return _HOLD_SHORT
+    return None
+
+
+def _reasoning_sent_apart(event: Mapping[str, Any]) -> bool:
+    """Return whether a stream event's chunk came with separated reasoning."""
+    if event.get("event") != "on_chat_model_stream":
+        return False
+    chunk = (event.get("data") or {}).get("chunk")
+    return bool(getattr(chunk, "additional_kwargs", {}).get(SEPARATED_REASONING_KWARG))
 
 
 def _partial_tag_len(text: str, tag: str) -> int:
@@ -886,8 +969,12 @@ class _ThinkStreamFilter:
     A bare ``</think>`` before any ``<think>`` (the opening tag was in the
     prompt, as with Qwen3 templates) drops whatever text is still held before
     it. Text already sent cannot be taken back: a voice satellite may have
-    spoken it, and the cleaned final reply replaces it in the chat only on a
-    turn that ends in text.
+    spoken it. So some models' turns are held (see _think_hold, #1019): a
+    Qwen3-family turn for its first _SHORT_HOLD_CHARS, long enough for a
+    stray draft and its tag; a prompt-opened reasoner's turn until the tag,
+    or until the turn ends when it wrote none. A turn that ends early (an
+    error, or a fallback taking over) releases a short hold's text, most
+    likely the answer, and drops a full hold's, most likely reasoning.
 
     Whitespace follows extract_final(collapse_whitespace=False): once a block
     has been removed, the reply's outer whitespace is stripped and nothing
@@ -899,8 +986,9 @@ class _ThinkStreamFilter:
     def __init__(self) -> None:
         self._reset()
 
-    def _reset(self) -> None:
-        """Start a new model turn."""
+    def _reset(self, hold: str | None = None) -> None:
+        """Start a new model turn, its text held as ``hold`` says."""
+        self._hold = hold
         self._pending = ""
         self._inside = False
         self._removed = False
@@ -963,6 +1051,15 @@ class _ThinkStreamFilter:
             keep = _partial_tag_len(self._pending, _THINK_OPEN)
             if self._bare_close_possible:
                 keep = max(keep, _partial_tag_len(self._pending, _THINK_CLOSE))
+                if self._hold == _HOLD_FULL or (
+                    self._hold == _HOLD_SHORT
+                    and len(self._pending) <= _SHORT_HOLD_CHARS
+                ):
+                    # Possibly reasoning: kept until its </think> drops it.
+                    keep = len(self._pending)
+                else:
+                    # Past the short hold: the text streams from here.
+                    self._hold = None
             out.append(self._visible(self._pending[: len(self._pending) - keep]))
             self._pending = self._pending[len(self._pending) - keep :]
             break
@@ -972,16 +1069,20 @@ class _ThinkStreamFilter:
         self,
         event_type: Any,
         deltas: Iterable[AssistantContentDeltaDict | ToolResultContentDeltaDict],
+        metadata: Mapping[str, Any] | None = None,
     ) -> Iterator[AssistantContentDeltaDict | ToolResultContentDeltaDict]:
         """
         Yield one event's ``deltas`` with content filtered; drop emptied ones.
 
         Model-call boundaries end a turn: a start discards anything a failed
-        turn left held, an end releases text held as a possible tag ahead of
-        the turn's tool calls.
+        turn left held and, from the event's ``metadata``, says whether the
+        model's text is held until its reasoning ends; an end releases text
+        held as a possible tag ahead of the turn's tool calls.
         """
         if event_type == "on_chat_model_start":
-            self.flush()
+            if tail := self.abandon():
+                yield AssistantContentDeltaDict(content=tail)
+            self._reset(_think_hold(metadata or {}))
         elif event_type == "on_chat_model_end" and (tail := self.flush()):
             yield AssistantContentDeltaDict(content=tail)
         for delta in deltas:
@@ -995,6 +1096,29 @@ class _ThinkStreamFilter:
                 )
             else:
                 yield delta
+
+    def reasoning_separated(self) -> str:
+        """
+        End a full hold: the server sends reasoning apart, so no tag is coming.
+
+        Returns the text held so far, now safe to show.
+        """
+        if self._hold != _HOLD_FULL:
+            return ""
+        self._hold = None
+        return self.feed("")
+
+    def abandon(self) -> str:
+        """
+        End a turn that stopped before its end: return what may still be shown.
+
+        A short hold's text is most likely the answer and goes out, as it would
+        have streamed without the hold; a full hold's, most likely reasoning,
+        is dropped, like the partial tag any turn may leave held.
+        """
+        hold = self._hold
+        tail = self.flush()
+        return tail if hold == _HOLD_SHORT else ""
 
     def flush(self) -> str:
         """End the model turn: return held text that never became a tag."""
@@ -1096,7 +1220,7 @@ async def _with_tool_acknowledgement(
             yield delta
 
 
-async def _stream_langgraph_to_ha(
+async def _stream_langgraph_to_ha(  # noqa: PLR0912
     event_stream: AsyncIterable[Mapping[str, Any]],
     _agent_id: str,
 ) -> AsyncGenerator[AssistantContentDeltaDict | ToolResultContentDeltaDict]:
@@ -1135,13 +1259,16 @@ async def _stream_langgraph_to_ha(
             node = metadata.get("langgraph_node") or event.get("name")
             event_type = event.get("event")
 
-            # Reset the per-turn flag at the start of each model call.
-            if node == "agent" and event_type == "on_chat_model_start":
-                text_streamed_in_turn = False
+            if _reasoning_sent_apart(event) and (
+                held := think_filter.reasoning_separated()
+            ):
+                text_streamed_in_turn = True
+                yield AssistantContentDeltaDict(content=held)
 
             for delta in think_filter.filter(
                 event_type,
                 _process_stream_event(event, pending_tool_map, unidentified_call_ids),
+                metadata,
             ):
                 new_role = delta.get("role")
                 if new_role == "assistant" and active_role == "assistant":
@@ -1151,6 +1278,13 @@ async def _stream_langgraph_to_ha(
                 if delta.get("content"):
                     text_streamed_in_turn = True
                 yield delta
+
+            # Reset the per-turn flag at the start of each model call, after
+            # the filter released what an abandoned call held (#1019): that
+            # text is the previous call's, and a non-streaming fallback's
+            # answer must still be sent below.
+            if node == "agent" and event_type == "on_chat_model_start":
+                text_streamed_in_turn = False
 
             # Non-streaming fallback: providers that don't emit on_chat_model_stream
             # only produce on_chat_model_start and on_chat_model_end — no chunks
@@ -1171,6 +1305,9 @@ async def _stream_langgraph_to_ha(
     except HomeAssistantError:
         # Application-level failure (e.g. model timeout) — not a generator bug.
         # Re-raise so _async_run_astream can handle recovery and user messaging.
+        # Text a short think hold kept back streamed before #1019: still sent.
+        if tail := think_filter.abandon():
+            yield AssistantContentDeltaDict(content=tail)
         raise
     except Exception:
         _LOGGER.exception("Error in LangGraph streaming transformation generator.")
@@ -1673,6 +1810,7 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
         langchain_tools: dict[str, Any] = {
             "get_and_analyze_camera_image": get_and_analyze_camera_image,
             "get_camera_last_events": get_camera_last_events,
+            "get_camera_history": get_camera_history,
             "upsert_memory": upsert_memory,
             "list_memories": list_memories,
             "forget_memory": forget_memory,
@@ -1797,12 +1935,52 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
         if sensor is None:
             return None
         state = self.hass.states.get(sensor)
+        if (
+            self.entry.runtime_data.options.get(CONF_VOXPRINT_WAIT, False)
+            and state is not None
+            and state.state == STATE_UNKNOWN
+            and (entry := registry.async_get(sensor)) is not None
+            and entry.platform == "voxprint"
+            and state.attributes.get("error") == "listening"
+        ):
+            state = await self._async_wait_for_voxprint(sensor, state)
         value = state.state.strip() if state else ""
         if value.casefold() in _NO_SPEAKER_STATES:
             return Speaker(name=None)
         return await self._async_person_speaker(value) or Speaker(
             name=_clean_speaker_name(value) or None
         )
+
+    async def _async_wait_for_voxprint(
+        self, sensor: str, initial: HAState
+    ) -> HAState | None:
+        """Wait up to 200 ms for the current listening turn to finish."""
+        result: asyncio.Future[HAState | None] = (
+            asyncio.get_running_loop().create_future()
+        )
+
+        @callback
+        def state_changed(event: Event[EventStateChangedData]) -> None:
+            if result.done():
+                return
+            new_state = event.data["new_state"]
+            # A fresh listening transition belongs to a later request.
+            if event.data["old_state"] is not initial or (
+                new_state is not None
+                and new_state.state == STATE_UNKNOWN
+                and new_state.attributes.get("error") == "listening"
+            ):
+                result.set_result(initial)
+            else:
+                result.set_result(new_state)
+
+        unsubscribe = async_track_state_change_event(self.hass, [sensor], state_changed)
+        try:
+            return await asyncio.wait_for(result, timeout=0.2)
+        except TimeoutError:
+            return initial
+        finally:
+            unsubscribe()
 
     def _warn_unusable_speaker_sensors(
         self, sensors: list[str], registry: er.EntityRegistry
@@ -2121,13 +2299,12 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
         # Post-process the final LLM text (entity ID resolution, YAML conversion).
         final_content = new_messages[-1].content
         if isinstance(final_content, str):
+            # Only schema-first YAML turns come here; every other turn streams.
             if options.get(CONF_SCHEMA_FIRST_YAML, False):
                 final_content = _maybe_fix_dashboard_entities(final_content, hass)
                 final_content = _convert_schema_json_to_yaml(
                     final_content, enabled=True
                 )
-            else:
-                final_content = _fix_entity_ids_in_text(final_content, hass)
             _LOGGER.debug("Final response content: %s", final_content)
 
         # Replace the final AIMessage content with the post-processed text so
@@ -2812,7 +2989,7 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
                 ended_prompts=runtime_data.ended_pin_prompts,
             )
 
-    async def _async_handle_message_active(  # noqa: PLR0911, PLR0912, PLR0913, PLR0915
+    async def _async_handle_message_active(  # noqa: PLR0911, PLR0913, PLR0915
         self,
         user_input: conversation.ConversationInput,
         chat_log: conversation.ChatLog,
@@ -2940,6 +3117,22 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
         ):
             return result
 
+        # Use the already-configured chat model from __init__.py. Checked before the
+        # acknowledgement: once a pipeline streams that, it never speaks an error.
+        base_llm = runtime_data.chat_model
+        if not runtime_data.chat_has_provider or not hasattr(base_llm, "bind_tools"):
+            _LOGGER.error("Error during conversation processing.")
+            intent_response = intent.IntentResponse(language=user_input.language)
+            intent_response.async_set_error(
+                intent.IntentResponseErrorCode.UNKNOWN,
+                _no_chat_model_message(
+                    self.entry, has_provider=runtime_data.chat_has_provider
+                ),
+            )
+            return conversation.ConversationResult(
+                response=intent_response, conversation_id=conversation_id
+            )
+
         # The schema-first path adds its whole reply at once, which a pipeline
         # already streaming (started by the acknowledgement) would never speak.
         ack = _voice_tool_acknowledgement(options, user_input)
@@ -2971,34 +3164,6 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
                 ],
             )
         )
-
-        # Use the already-configured chat model from __init__.py.
-        base_llm = runtime_data.chat_model
-        if not hasattr(base_llm, "bind_tools"):
-            _LOGGER.error("Error during conversation processing.")
-            intent_response = intent.IntentResponse(language=user_input.language)
-            has_provider = any(
-                subentry.subentry_type == SUBENTRY_TYPE_MODEL_PROVIDER
-                for subentry in self.entry.subentries.values()
-            )
-            if not has_provider:
-                msg = (
-                    "This integration isn't configured with a model provider. "
-                    "Go to Settings -> Devices & Services -> Home Generative Agent -> "
-                    "Add Model Provider."
-                )
-            else:
-                msg = (
-                    "This model doesn't support tool calling. "
-                    "Choose a compatible model or provider."
-                )
-            intent_response.async_set_error(
-                intent.IntentResponseErrorCode.UNKNOWN,
-                msg,
-            )
-            return conversation.ConversationResult(
-                response=intent_response, conversation_id=conversation_id
-            )
 
         app_config: RunnableConfig = {
             "configurable": {
@@ -3240,6 +3405,7 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
         local_tools = {
             "get_and_analyze_camera_image": get_and_analyze_camera_image,
             "get_camera_last_events": get_camera_last_events,
+            "get_camera_history": get_camera_history,
             "upsert_memory": upsert_memory,
             "list_memories": list_memories,
             "forget_memory": forget_memory,
@@ -3629,15 +3795,27 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
         embedding-provider blip recovers on its own.
         """
         before = runtime_data.embedding_fingerprint
+        # Time budget: this write sits on the user-facing turn's critical
+        # path; a hung embedding provider must not stall the voice turn.
+        budget = asyncio.timeout(_TOOL_INDEX_DELTA_TIMEOUT_S)
         try:
-            # Time budget: this write sits on the user-facing turn's critical
-            # path; a hung embedding provider must not stall the voice turn.
-            async with asyncio.timeout(_TOOL_INDEX_DELTA_TIMEOUT_S):
+            async with budget:
                 await gather_store_puts_in_chunks(index_tasks)
         except Exception as err:
             if isinstance(err, EmbeddingsUnavailableError):
                 # Down, held or timed out: the chain logged why (#969).
                 _LOGGER.debug("Tool index top-up skipped; retrying next turn: %s", err)
+            elif budget.expired():
+                # Past this write's own budget, which is shorter than a
+                # provider's limit: most often a model still loading (#1151),
+                # which the store's task goes on waiting for. Expected, so no
+                # traceback; a warning, since a top-up that never fits repeats
+                # this every turn.
+                _LOGGER.warning(
+                    "Tool index top-up not finished within %.0f s (the embedding "
+                    "model may still be loading); retrying next turn",
+                    _TOOL_INDEX_DELTA_TIMEOUT_S,
+                )
             else:
                 _LOGGER.exception("Tool index top-up write failed; retrying next turn")
             # Terminal sensor signal: retrieval still serves the pre-delta

@@ -11,12 +11,30 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 import voluptuous as vol
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from custom_components.home_generative_agent.const import (
     CONF_SENTINEL_DISCOVERY_INTERVAL_SECONDS,
     SENTINEL_TRIAGE_CALL_GAP_S,
+    SIGNAL_SENTINEL_RUN_COMPLETE,
+)
+from custom_components.home_generative_agent.core.discovery_guard import (
+    OUTCOME_DEFERRED,
+    OUTCOME_EMPTY_OUTPUT,
+    OUTCOME_ERROR,
+    OUTCOME_INVALID_OUTPUT,
+    OUTCOME_LLM_ERROR,
+    OUTCOME_NO_MODEL,
+    OUTCOME_OK,
+    OUTCOME_SNAPSHOT_ERROR,
+    OUTCOME_TIMEOUT,
+    DiscoveryHealth,
+    async_sync_discovery_issue,
+    discovery_health,
+    failed_call_outcome,
+    resolved_model_name,
 )
 from custom_components.home_generative_agent.core.stop_latch import StopLatch
 from custom_components.home_generative_agent.core.utils import (
@@ -25,6 +43,7 @@ from custom_components.home_generative_agent.core.utils import (
     cancel_and_wait,
     cancel_requested,
     extract_final,
+    loads_model_json_object,
     run_sentinel_model_call,
     wait_sentinel_call_gap,
 )
@@ -50,9 +69,13 @@ from .discovery_semantic import (
     sanitize_environmental_candidate,
 )
 from .evidence_paths import (
+    EVIDENCE_DEVICE_CLASSES_KEY,
+    candidate_pattern_prose,
+    candidate_states_motion_direction,
     is_derived_path,
     network_client_keys,
     network_posture_keys,
+    recordable_device_class,
 )
 from .logging_utils import RepeatingLogLimiter
 from .proposal_templates import explain_normalize_candidate
@@ -72,6 +95,10 @@ LOGGER = logging.getLogger(__name__)
 # Hard cap on discovery LLM calls: prevents the chat model from being
 # monopolised when the snapshot is large (observed 180s+ without a cap).
 _DISCOVERY_LLM_TIMEOUT_S: float = 60.0
+# How much of an unparseable discovery reply the debug log shows (#1114).
+_INVALID_OUTPUT_LOG_CHARS = 500
+# When the cycle behind a stored record finished, on Home Assistant's clock.
+_COMPLETED_AT_KEY = "completed_at"
 # Max semantic keys sent in the discovery prompt. The post-hoc filter catches
 # any duplicates that slip through, so a generous cap is safe.
 _MAX_SEMANTIC_KEYS_IN_PROMPT: int = 60
@@ -207,6 +234,117 @@ def _battery_level_entity_ids(
     return entity_ids
 
 
+# A motion or environmental sensor in an evidence path of any shape. The
+# lookbehind keeps "sensor.x" from matching inside "binary_sensor.x". Entity
+# IDs are lower-case ASCII; an ID written any other way names no entity, and
+# a rule on it would never resolve its sensor.
+_CLASSED_ENTITY_RE = re.compile(
+    r"(?<![a-z0-9_.])((?:binary_sensor|sensor)\.[a-z0-9_]+)", re.ASCII
+)
+# In prose only a binary sensor is looked up: that is all the normalizer's
+# text fallback takes from prose (issue #518).
+_PROSE_CLASSED_ENTITY_RE = re.compile(
+    r"(?<![a-z0-9_.])(binary_sensor\.[a-z0-9_]+)", re.ASCII
+)
+
+
+def _cites_only_environmental_sensors(path: str, classes: dict[str, str]) -> bool:
+    """Return True when a path names sensors, all of them environmental."""
+    cited = _CLASSED_ENTITY_RE.findall(path)
+    return bool(cited) and all(
+        entity_id.startswith("sensor.") and entity_id in classes for entity_id in cited
+    )
+
+
+def _cited_device_classes(
+    hass: HomeAssistant, candidate: dict[str, Any]
+) -> dict[str, str]:
+    """Return the classes worth recording for the sensors a candidate names."""
+    # Some tests build the engine around a bare object.
+    states = getattr(hass, "states", None)
+    if states is None:
+        return {}
+    in_paths: set[str] = set()
+    evidence_paths = candidate.get("evidence_paths")
+    if isinstance(evidence_paths, list):
+        for path in evidence_paths:
+            if isinstance(path, str):
+                in_paths.update(_CLASSED_ENTITY_RE.findall(path))
+    named = set(in_paths)
+    for field in ("title", "summary", "pattern", "suggested_type"):
+        named.update(_PROSE_CLASSED_ENTITY_RE.findall(str(candidate.get(field, ""))))
+    classes: dict[str, str] = {}
+    for entity_id in sorted(named):
+        attributes = getattr(states.get(entity_id), "attributes", None)
+        if isinstance(attributes, Mapping):
+            device_class = recordable_device_class(
+                entity_id, attributes.get("device_class")
+            )
+            if device_class is not None:
+                classes[entity_id] = device_class
+    # An environmental class may route only a candidate that cites nothing
+    # but environmental sensors and derived context. Anything else it cites
+    # may be what the proposal is about: a battery or power sensor named in
+    # the home's language, an alarm, a lock, an entity given only by index.
+    # None of those has a name or a class here to say so, and the rule would
+    # land on the thermometer cited beside it (review of #962).
+    paths = evidence_paths if isinstance(evidence_paths, list) else []
+    if not all(
+        isinstance(path, str)
+        and (is_derived_path(path) or _cites_only_environmental_sensors(path, classes))
+        for path in paths
+    ):
+        classes = {
+            entity_id: device_class
+            for entity_id, device_class in classes.items()
+            if not entity_id.startswith("sensor.")
+        }
+    return classes
+
+
+def _record_evidence_device_classes(
+    hass: HomeAssistant, candidate: dict[str, Any]
+) -> dict[str, Any]:
+    """
+    Record what Home Assistant says each cited sensor is (issues #961, #962).
+
+    Entity IDs follow the home's language, so the normalizer and the semantic
+    key cannot tell from the name that ``binary_sensor.chodba`` is a motion
+    sensor or ``sensor.podkrovi_teplota`` a temperature. Live state metadata
+    can, the same way _is_battery_level_entity reads it. Only motion binary
+    sensors and environmental sensors are recorded, and only entities the
+    candidate itself names: in an evidence path, or for a binary sensor in
+    its prose too.
+
+    The classes are recorded only when they are what makes the candidate a
+    rule: a candidate that already normalizes without them is left exactly
+    as it was, in its rule, its key and its stored text, and so is one they
+    do not help. Two review passes found a dozen ways a class changes a
+    candidate that was fine without it; this rules the whole kind out.
+
+    Whatever the model put in the field is dropped first: the field decides
+    which rule a proposal becomes, so only this function may write it.
+    """
+    plain = candidate
+    if EVIDENCE_DEVICE_CLASSES_KEY in candidate:
+        plain = dict(candidate)
+        del plain[EVIDENCE_DEVICE_CLASSES_KEY]
+    # The normalizer expects the schema's list of strings; a direct caller
+    # may pass less, and must not crash the discovery cycle here.
+    evidence_paths = plain.get("evidence_paths")
+    if not isinstance(evidence_paths, list) or not all(
+        isinstance(path, str) for path in evidence_paths
+    ):
+        return plain
+    classes = _cited_device_classes(hass, plain)
+    if not classes or explain_normalize_candidate(plain).normalized is not None:
+        return plain
+    recorded = {**plain, EVIDENCE_DEVICE_CLASSES_KEY: classes}
+    if explain_normalize_candidate(recorded).normalized is None:
+        return plain
+    return recorded
+
+
 def _backfill_battery_evidence(
     candidate: dict[str, Any],
     key: str | None,
@@ -277,6 +415,7 @@ _STATIC_RULE_IDS: frozenset[str] = frozenset(
         "unlocked_lock_at_night",
         "open_entry_while_away",
         "appliance_power_duration",
+        "plug_on_while_away",
         "camera_entry_unsecured",
         "unknown_person_camera_no_home",
         "unknown_person_camera_night_home",
@@ -305,6 +444,8 @@ class SentinelDiscoveryEngine:
         baseline_updater: SentinelBaselineUpdater | None = None,
         deployment: str = "edge",
         health_stats: dict[str, Any] | None = None,
+        entry_id: str | None = None,
+        model_key: str = "",
     ) -> None:
         """Initialize advisory discovery dependencies and runtime state."""
         self._hass = hass
@@ -320,6 +461,17 @@ class SentinelDiscoveryEngine:
         self._stop_event = asyncio.Event()
         self._run_lock = asyncio.Lock()
         self._discovery_cycle_stats: dict[str, int] = {}
+        # Whose repair issue a run of failed cycles raises. None raises none:
+        # with discovery off, only a manual run ever gets here.
+        self._entry_id = entry_id
+        # How the cycles have been ending (#1173), across the entry's reloads.
+        self._health = (
+            DiscoveryHealth()
+            if entry_id is None
+            else discovery_health(hass, entry_id, model_key)
+        )
+        # The model that wrote the last cycle's reply, when it got one.
+        self._answered_by: str | None = None
         self._log_limiter = RepeatingLogLimiter(LOGGER)
         # One-way latch set by stop(). An engine belongs to exactly one
         # config-entry setup, so once it has been stopped it must never run
@@ -451,24 +603,87 @@ class SentinelDiscoveryEngine:
         async with self._run_lock:
             if self._stopped:
                 return False
-            await self._run_once()
+            try:
+                outcome = await self._run_once()
+            except Exception:
+                # A cancel the model library turned into an error is a stop,
+                # not a failed cycle (#985).
+                if not cancel_requested():
+                    self._note_outcome(OUTCOME_ERROR)
+                raise
+            self._note_outcome(outcome)
         return True
+
+    def _note_outcome(self, outcome: str) -> None:
+        """Record how a cycle ended, and raise or clear the repair issue."""
+        if self._stopped:
+            # A cycle that outlived the stop: the reloaded entry's engine, or
+            # the cleanup of a removed one, owns the issue now.
+            return
+        if outcome == OUTCOME_OK:
+            self._health.note_success(dt_util.utcnow().isoformat())
+        else:
+            self._health.note_failure(
+                outcome, self._answered_by or resolved_model_name(self._model)
+            )
+        if self._entry_id is None:
+            return
+        async_sync_discovery_issue(self._hass, self._entry_id, self._health)
+        # The health sensor otherwise shows this only after the next Sentinel
+        # run.
+        async_dispatcher_send(self._hass, SIGNAL_SENTINEL_RUN_COMPLETE)
+
+    @property
+    def last_outcome(self) -> str | None:
+        """Return how the most recent cycle ended."""
+        return self._health.last_outcome
 
     @property
     def discovery_cycle_stats(self) -> dict[str, int]:
         """Return stats from the most recent discovery cycle."""
         return dict(self._discovery_cycle_stats)
 
-    async def _run_once(self) -> None:  # noqa: PLR0911, PLR0912, PLR0915
-        self._discovery_cycle_stats = {
+    async def async_health(self) -> dict[str, Any]:
+        """Return how the discovery cycles have been ending (#1173)."""
+        last_success = self._health.last_success
+        if last_success is None:
+            # Nothing since Home Assistant started: the newest stored record
+            # says when a cycle last succeeded before that.
+            # Not its generated_at, which the model writes.
+            for record in await self._store.async_get_latest(1):
+                stored = record.get(_COMPLETED_AT_KEY)
+                last_success = stored if isinstance(stored, str) else None
+        return {
+            "last_outcome": self._health.last_outcome,
+            "last_success": last_success,
+            "consecutive_failures": self._health.failures,
+        }
+
+    async def _run_once(self) -> str:
+        """Run one discovery cycle and return its outcome."""
+        stats = {
             "candidates_generated": 0,
             "candidates_novel": 0,
             "candidates_deduplicated": 0,
             "unsupported_ttl_expired": 0,
         }
+        self._answered_by = None
+        # The counts change together with the outcome: zeros beside the last
+        # cycle's "ok" would read as a cycle that found nothing. A cancelled
+        # cycle has no outcome, so it leaves them alone.
+        try:
+            outcome = await self._run_cycle(stats)
+        except Exception:
+            if not cancel_requested():
+                self._discovery_cycle_stats = stats
+            raise
+        self._discovery_cycle_stats = stats
+        return outcome
+
+    async def _run_cycle(self, stats: dict[str, int]) -> str:  # noqa: PLR0911, PLR0912, PLR0915
         if self._model is None:
             LOGGER.warning("Discovery skipped: no model configured.")
-            return
+            return OUTCOME_NO_MODEL
 
         try:
             snapshot = await async_build_full_state_snapshot(self._hass)
@@ -476,8 +691,9 @@ class SentinelDiscoveryEngine:
             self._log_limiter.warning(
                 "snapshot_build",
                 "Failed to build snapshot for discovery.",
+                exc_info=True,
             )
-            return
+            return OUTCOME_SNAPSHOT_ERROR
         self._log_limiter.recovered(
             "snapshot_build",
             "Discovery snapshot build recovered after %d failed cycle(s).",
@@ -493,8 +709,10 @@ class SentinelDiscoveryEngine:
         reduced_snapshot = redact_network_identifiers(
             reduce_snapshot_for_discovery(snapshot)
         )
+        # Not ASCII-escaped: the model is asked to write a sensor's unit as
+        # the snapshot shows it, and would copy "\u00b0F" for "°F" (#1196).
         compact_snapshot = json.dumps(
-            reduced_snapshot, default=str, separators=(",", ":")
+            reduced_snapshot, default=str, separators=(",", ":"), ensure_ascii=False
         )
         # Bug 3 fix: prune stale unsupported proposals before building exclusion
         # context so they stop blocking the card indefinitely.  Wrapped in
@@ -509,7 +727,7 @@ class SentinelDiscoveryEngine:
                         "Discovery TTL cleanup: expired %d unsupported proposal(s).",
                         expired,
                     )
-                    self._discovery_cycle_stats["unsupported_ttl_expired"] += expired
+                    stats["unsupported_ttl_expired"] += expired
             except Exception:  # noqa: BLE001
                 self._log_limiter.warning(
                     "ttl_cleanup",
@@ -581,6 +799,15 @@ class SentinelDiscoveryEngine:
             len(unmonitored),
             unmonitored,
         )
+        if getattr(self._model, "is_null_model", False) is True:
+            # The placeholder setup puts in for a provider that did not answer
+            # then: its reply reads as an empty one.
+            self._log_limiter.warning(
+                "null_model",
+                "Discovery skipped: the model's provider was unavailable when "
+                "Home Generative Agent loaded.",
+            )
+            return OUTCOME_NO_MODEL
         unmonitored_json = json.dumps(unmonitored, separators=(",", ":"))
 
         now = dt_util.utcnow().isoformat()
@@ -613,56 +840,62 @@ class SentinelDiscoveryEngine:
             )
         except SentinelLLMDeferredError as err:
             LOGGER.info("Discovery LLM call deferred: %s", err)
-            return
-        except TimeoutError:
-            self._log_limiter.warning(
-                "llm_call",
-                "Discovery LLM call timed out after %.0fs; skipping cycle.",
-                _DISCOVERY_LLM_TIMEOUT_S,
-            )
-            return
+            return OUTCOME_DEFERRED
         except Exception as err:  # noqa: BLE001
             # Provider errors (e.g. ollama.ResponseError for an un-pulled
             # model, httpx transport failures) do not subclass the usual
             # ValueError/RuntimeError families; a narrow catch here let them
             # escape and kill the discovery loop (issue #465).
-            self._log_limiter.warning(
-                "llm_call",
-                "Discovery LLM call failed: %s",
-                err,
+            outcome = failed_call_outcome(err)
+            # A limiter key each: the notice for one kind names its log line,
+            # which a run of the other must not have used up.
+            if type(err) is TimeoutError:
+                self._log_limiter.warning(
+                    outcome,
+                    "Discovery LLM call timed out after %.0fs; skipping cycle.",
+                    _DISCOVERY_LLM_TIMEOUT_S,
+                )
+            else:
+                self._log_limiter.warning(outcome, "Discovery LLM call failed: %s", err)
+            return outcome
+        for failed in (OUTCOME_TIMEOUT, OUTCOME_LLM_ERROR):
+            self._log_limiter.recovered(
+                failed, "Discovery LLM call recovered after %d failed cycle(s)."
             )
-            return
-        self._log_limiter.recovered(
-            "llm_call",
-            "Discovery LLM call recovered after %d failed cycle(s).",
-        )
 
+        # A fallback may have answered, not the model configured first.
+        metadata = getattr(result, "response_metadata", None)
+        if isinstance(metadata, Mapping):
+            name = metadata.get("model") or metadata.get("model_name")
+            self._answered_by = str(name) if name else None
         content = extract_final(getattr(result, "content", None) or "")
         if not content:
-            LOGGER.debug("Discovery LLM returned empty content.")
-            return
+            self._log_limiter.warning(
+                OUTCOME_EMPTY_OUTPUT, "Discovery LLM returned an empty reply."
+            )
+            return OUTCOME_EMPTY_OUTPUT
+        self._log_limiter.recovered(
+            OUTCOME_EMPTY_OUTPUT,
+            "Discovery LLM reply recovered after %d empty response(s).",
+        )
 
         try:
-            payload = json.loads(content)
-        except (json.JSONDecodeError, TypeError):
-            self._log_limiter.warning(
-                "invalid_output",
-                "Discovery output was not valid JSON.",
-            )
-            return
+            # Claude and Gemini often fence the JSON (#1114); any text around
+            # the object raises.
+            payload = loads_model_json_object(content)
+        except ValueError:
+            self._log_invalid_output(content, "was not a single JSON object")
+            return OUTCOME_INVALID_OUTPUT
 
         payload.setdefault("schema_version", DISCOVERY_SCHEMA_VERSION)
         payload.setdefault("generated_at", now)
-        payload.setdefault("model", _resolved_model_name(self._model))
+        payload.setdefault("model", resolved_model_name(self._model))
 
         try:
             validated = cast("dict[str, Any]", DISCOVERY_OUTPUT_SCHEMA(payload))
         except vol.Invalid:
-            self._log_limiter.warning(
-                "invalid_output",
-                "Discovery output failed schema validation.",
-            )
-            return
+            self._log_invalid_output(content, "failed schema validation")
+            return OUTCOME_INVALID_OUTPUT
         self._log_limiter.recovered(
             "invalid_output",
             "Discovery output recovered after %d invalid response(s).",
@@ -674,13 +907,23 @@ class SentinelDiscoveryEngine:
                 "invalid_candidates",
                 "Discovery output candidates were not a list.",
             )
-            return
+            return OUTCOME_INVALID_OUTPUT
         self._log_limiter.recovered(
             "invalid_candidates",
             "Discovery candidates recovered after %d invalid response(s).",
         )
         candidates = [item for item in raw_candidates if isinstance(item, dict)]
-        self._discovery_cycle_stats["candidates_generated"] = len(candidates)
+        stats["candidates_generated"] = len(candidates)
+        unlabelled = sum(
+            1 for item in candidates if _motion_candidate_without_direction(item)
+        )
+        if unlabelled:
+            # Not an error: such a candidate is read from its prose, as before
+            # the prompt asked for the label (issue #1174).
+            LOGGER.debug(
+                "Discovery: %d motion candidate(s) state no direction in pattern.",
+                unlabelled,
+            )
         candidates, unknown_network = _drop_unknown_network_citations(
             candidates, reduced_snapshot
         )
@@ -695,18 +938,33 @@ class SentinelDiscoveryEngine:
             _battery_level_entity_ids(self._hass, snapshot),
         )
         filtered_candidates = [*unknown_network, *filtered_candidates]
-        self._discovery_cycle_stats["candidates_novel"] = len(filtered)
-        self._discovery_cycle_stats["candidates_deduplicated"] = len(
-            filtered_candidates
-        )
+        stats["candidates_novel"] = len(filtered)
+        stats["candidates_deduplicated"] = len(filtered_candidates)
         validated["candidates"] = filtered
         validated["filtered_candidates"] = filtered_candidates
+        validated[_COMPLETED_AT_KEY] = dt_util.utcnow().isoformat()
         await self._store.async_append(validated)
         LOGGER.info(
             "Discovery cycle complete: %d generated, %d novel, %d deduplicated.",
             len(candidates),
             len(filtered),
             len(filtered_candidates),
+        )
+        return OUTCOME_OK
+
+    def _log_invalid_output(self, content: str, problem: str) -> None:
+        """Warn about an unusable discovery reply; debug logging shows its start."""
+        self._log_limiter.warning(
+            "invalid_output",
+            "Discovery output %s (%d chars); debug logging shows the start of "
+            "the reply.",
+            problem,
+            len(content),
+        )
+        LOGGER.debug(
+            "Discovery output that %s: %s",
+            problem,
+            content[:_INVALID_OUTPUT_LOG_CHARS],
         )
 
     async def _existing_semantic_context(  # noqa: PLR0912
@@ -817,7 +1075,11 @@ class SentinelDiscoveryEngine:
         filtered: list[dict[str, Any]] = []
         dropped: list[dict[str, str]] = []
         entity_descriptor_index = _build_entity_descriptor_index(known_entity_ids or [])
-        for candidate in candidates:
+        for llm_candidate in candidates:
+            # First, so every later step keys and stores the same candidate.
+            # The guards below read only paths and prose, which this leaves
+            # as the model wrote them.
+            candidate = _record_evidence_device_classes(self._hass, llm_candidate)
             # Hard filter: candidates whose every evidence_path is a
             # 'derived.*' context path have no concrete entity evidence and
             # can never be promoted to a rule.  Gate BEFORE the dedup check
@@ -872,7 +1134,7 @@ class SentinelDiscoveryEngine:
             # stripped clause must still drop the candidate).
             sanitized = sanitize_environmental_candidate(candidate)
             if sanitized is not None:
-                candidate = sanitized  # noqa: PLW2901
+                candidate = sanitized
             # Issue #571: a low-battery candidate that names a device address
             # but cites no entity keys None and can never dedup against the
             # properly-evidenced proposal about that same sensor. Resolve the
@@ -880,7 +1142,7 @@ class SentinelDiscoveryEngine:
             # entity-text-mismatch guards for the same reason the
             # environmental sanitizer does: those guards must judge the LLM's
             # actual output, not a copy this code wrote.
-            candidate, key = _backfill_battery_evidence(  # noqa: PLW2901
+            candidate, key = _backfill_battery_evidence(
                 candidate,
                 candidate_semantic_key(candidate),
                 battery_entity_ids,
@@ -1053,6 +1315,22 @@ def _drop_unknown_network_citations(
     return kept, dropped
 
 
+_MOTION_NAMED_EVIDENCE_RE = re.compile(
+    r"binary_sensor\.[a-z0-9_]*(?:motion|occupancy|pir|vmd)"
+)
+
+
+def _motion_candidate_without_direction(candidate: dict[str, Any]) -> bool:
+    """Return True for a candidate citing a motion sensor with no direction label."""
+    paths = candidate.get("evidence_paths")
+    if not isinstance(paths, list) or candidate_states_motion_direction(candidate):
+        return False
+    return any(
+        isinstance(path, str) and _MOTION_NAMED_EVIDENCE_RE.search(path)
+        for path in paths
+    )
+
+
 def _entity_ids_from_evidence_paths(evidence_paths: object) -> set[str]:
     """Extract concrete entity IDs from LLM evidence path strings."""
     if not isinstance(evidence_paths, list):
@@ -1099,8 +1377,12 @@ def _candidate_text_entity_mismatches(
     """
     if not evidence_entity_ids or not entity_descriptor_index:
         return set()
+    # The motion direction label in pattern is not a description of any
+    # entity: its "motion" would complete the name of an uncited sensor.
     text = " ".join(
-        str(candidate.get(field, ""))
+        candidate_pattern_prose(candidate)
+        if field == "pattern"
+        else str(candidate.get(field, ""))
         for field in ("candidate_id", "title", "summary", "pattern")
     ).lower()
     text_tokens = _normalized_descriptor_tokens(text)
@@ -1135,35 +1417,6 @@ def _singularize_token(token: str) -> str:
     if len(token) > _MIN_PLURAL_TOKEN_LENGTH and token.endswith("s"):
         return token[:-1]
     return token
-
-
-def _resolved_model_name(model: Any) -> str:
-    """
-    Best-effort name of the model a runnable will actually invoke.
-
-    Models arrive here as bound runnables (``.with_config(...)``) whose
-    effective model lives in the binding's configurable section; fallback
-    wrappers (``FallbackChatModel``) carry an empty wrapper config and expose
-    the bound per-provider models via ``chain``, whose first member is the
-    primary selected at setup; raw chat models expose a ``model`` attribute.
-    Recording the resolved name in discovery payloads makes model
-    misconfiguration diagnosable from the audit trail (issue #465).
-    """
-    config = getattr(model, "config", None)
-    if isinstance(config, Mapping):
-        configurable = config.get("configurable")
-        if isinstance(configurable, Mapping):
-            for key in ("model", "model_name"):
-                name = configurable.get(key)
-                if name:
-                    return str(name)
-    chain = getattr(model, "chain", None)
-    if isinstance(chain, list) and chain:
-        first = chain[0]
-        if isinstance(first, tuple) and first:
-            return _resolved_model_name(first[0])
-    name = getattr(model, "model", None)
-    return str(name) if name else "unknown"
 
 
 def _coerce_int(value: object | None, default: int) -> int:

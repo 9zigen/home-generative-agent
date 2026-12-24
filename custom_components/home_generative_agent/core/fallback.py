@@ -315,6 +315,18 @@ _CONNECTION_ERROR_NAMES = frozenset({"APIConnectionError"})
 _HEADER_ECHO_ERROR_NAMES = frozenset({"LocalProtocolError"})
 
 
+def is_empty_content_error(err: BaseException) -> bool:
+    """Return True if the model answered, but ran out of length with no text."""
+    seen: BaseException | None = err
+    for _ in range(_MAX_CAUSE_DEPTH):
+        if seen is None:
+            return False
+        if isinstance(seen, EmptyModelContentError):
+            return True
+        seen = seen.__cause__
+    return False
+
+
 def _next_in_chain(err: BaseException) -> BaseException | None:
     """Return the error a traceback prints after this one, if any."""
     if err.__cause__ is not None:
@@ -447,30 +459,50 @@ def _unreachable_last(
     wrapper: FallbackChatModel | FallbackVLM, members: list[int], probes: list[str]
 ) -> tuple[list[int], int]:
     """
-    Move the members an earlier call of this turn could not connect to last.
+    Move the members an earlier call could not connect to last.
+
+    Those an earlier call of this turn could not reach, and those the
+    entry's tracker holds unreachable after failed attempts in a row.
 
     They are still tried when every other member fails, so a fallback that
     cannot answer costs nothing new. Nothing is counted against a member for
     being moved, and a call made of half-open tries keeps its order, which
     the breaker chose (#881).
 
-    Also returns how many members share the caller's time. The moved ones do
-    not: the member ahead of them gets all that is left, as it did when it
-    was tried after them, and they get what it leaves.
+    Also returns how many members share the caller's time. Those moved for
+    the turn do not: the member ahead of them gets all that is left, as it
+    did when it was tried after them, and they get what it leaves. With a
+    member the tracker holds, every member keeps its share.
     """
-    scope = _open_turn()
-    if scope is None or not scope.unreachable or probes:
+    if probes:
         return members, len(members)
-    unreachable = scope.unreachable
+    scope = _open_turn()
+    tracker = wrapper.stall_tracker
+    ids = [wrapper.chain[i][2] for i in members]
+    in_turn = {p for p in ids if scope is not None and p in scope.unreachable}
+    others = [p for p in ids if p not in in_turn]
+    held: set[str] = set()
+    # Across turns and features (#1027): the entry's tracker counted failed
+    # connection attempts in a row, whichever chain made them. It is asked
+    # only when a member could go ahead, as its answer can use up the one
+    # try in place that a wait allows.
+    if tracker is not None and len(others) > 1:
+        held = {p for p in others if not tracker.take_place_in_chain(p)}
+    unreachable = in_turn | held
     first = [i for i in members if wrapper.chain[i][2] not in unreachable]
     last = [i for i in members if wrapper.chain[i][2] in unreachable]
     if not first or not last:
         return members, len(members)
+    # A member moved for this turn gets what the one ahead leaves. One the
+    # tracker holds may be back already, as another feature's failures put
+    # it there, so it keeps its share of the time: a fallback that hangs
+    # ahead of it must not use up the call.
+    sharing = len(members) if held else len(first)
     LOGGER.debug(
-        "Not reached earlier in this turn, so tried last: %s",
+        "Not reached earlier, so tried last: %s",
         ", ".join(wrapper.chain[i][2] for i in last),
     )
-    return first + last, len(first)
+    return first + last, sharing
 
 
 def _is_retryable(err: Exception) -> bool:
@@ -560,6 +592,10 @@ def _merge_model_config(model: Any, config: dict[str, Any] | None) -> dict[str, 
     return _merge_config(existing if isinstance(existing, dict) else None, config)
 
 
+class EmptyModelContentError(HomeAssistantError):
+    """The model used up its output length without answering anything."""
+
+
 def _retryable_empty_response(result: Any) -> HomeAssistantError | None:
     """Return retryable error when a model hit length limit with empty content."""
     content = getattr(result, "content", None)
@@ -586,7 +622,7 @@ def _retryable_empty_response(result: Any) -> HomeAssistantError | None:
 
     model_name = metadata.get("model_name") or metadata.get("model")
     msg = f"Empty model content after length-limited response from {model_name}"
-    return HomeAssistantError(msg)
+    return EmptyModelContentError(msg)
 
 
 def _raise_for_retryable_empty_response(result: Any) -> None:
@@ -1157,6 +1193,10 @@ def _handle_member_failure(  # noqa: PLR0913
         and started >= scope.answered_at.get(provider_id, 0.0)
     ):
         scope.unreachable.add(provider_id)
+    if wrapper.stall_tracker is not None and never_connected(err):
+        # A lone provider's attempts count too: another feature's chain may
+        # have a fallback for it.
+        wrapper.stall_tracker.record_unreachable(provider_id, started=started)
     # Only a long wait is evidence of a hang: a slow model missing a short
     # Sentinel deadline, or our own connection pool timing out, is not a
     # stalled provider.
@@ -1578,13 +1618,18 @@ def with_member_configurable(
     model. A chain wrapper's own ``config`` is empty, so values read from it
     would miss each member's settings (its model name, whether it has a
     ``reasoning`` field); this reads and binds each member's own instead.
-    A bare model uses *deployment*.
+    A bare model uses *deployment*. The values merge into each model's own
+    config: LangChain's ``with_config`` on a configurable model replaces it,
+    which would drop its model name and context.
     """
     if isinstance(model, (FallbackChatModel, FallbackVLM)):
         chain = [
             (
                 member.with_config(
-                    config={"configurable": configurable_for(member, member_deployment)}
+                    config=_merge_model_config(
+                        member,
+                        {"configurable": configurable_for(member, member_deployment)},
+                    )
                 ),
                 member_deployment,
                 provider_id,
@@ -1613,11 +1658,14 @@ def with_member_configurable(
             if source is None
             else (
                 source[0].with_config(
-                    config={
-                        "configurable": configurable_for(
-                            source[0], model.chain[index][1]
-                        )
-                    }
+                    config=_merge_model_config(
+                        source[0],
+                        {
+                            "configurable": configurable_for(
+                                source[0], model.chain[index][1]
+                            )
+                        },
+                    )
                 ),
                 source[1],
                 source[2],
@@ -1626,7 +1674,9 @@ def with_member_configurable(
         ]
         return wrapped
     return model.with_config(
-        config={"configurable": configurable_for(model, deployment)}
+        config=_merge_model_config(
+            model, {"configurable": configurable_for(model, deployment)}
+        )
     )
 
 
@@ -1636,17 +1686,20 @@ def with_member_configurable(
 # `kill -STOP`, a host swapping hard, a suspended VM) held the call, and the
 # conversation turn searching its tools and memories, with no end. An embedding
 # answers in well under a second; this leaves room for loading the model into
-# memory first. A call with many texts gets more time for each. A call through
+# memory first. That took 22 s on a 12 GB GPU and more than the first limit of
+# 30 s right after a restart, with other models loading (#1151), so a frozen
+# server with no fallback now costs a minute, again each time its hold below
+# has run out. A call with many texts gets more time for each. A call through
 # the store runs in the store's own task, so a caller's shorter limit only
 # stops it waiting. A direct caller with a limit no longer than this (the
 # camera caption scan, the embedding-size probe) cancels the call itself:
 # there the next provider is not tried and no hold starts (TODOS.md).
-EMBEDDING_CALL_TIMEOUT_S = 30.0
+EMBEDDING_CALL_TIMEOUT_S = 60.0
 EMBEDDING_TIMEOUT_PER_TEXT_S = 0.25
 # How long a provider that timed out is skipped (#969). A turn makes several
 # searches one after another, and a lone provider has no circuit breaker; the
 # breaker of a longer chain needs three failures within its 60 s window, which
-# timeouts 30 s apart never reach. Without the hold every search waited out a
+# timeouts a minute apart never reach. Without the hold every search waited out a
 # frozen server again.
 EMBEDDING_TIMEOUT_HOLD_S = 60.0
 

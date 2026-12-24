@@ -192,9 +192,9 @@
             "instructions": "Ses yönergeleri (isteğe bağlı)"
           },
           "data_description": {
-            "voice": "OpenAI: alloy, ash, ballad, cedar, coral, echo, fable, marin, nova, onyx, sage, shimmer veya verse. Yerel: sunucunun modelinin sağladığı bir ses kimliği, örn. Kokoro için af_heart.",
-            "speed": "Oynatma hızı çarpanı, 0,25 ile 4,0 arası. 1,0 normal hızdır.",
-            "instructions": "Sesin nasıl olması gerektiği, örn. ton veya tempo. Yalnızca OpenAI gpt-4o-mini-tts modelleri kullanır; diğerlerinde yok sayılır."
+            "voice": "OpenAI gpt-realtime-2.1-mini: alloy, ash, ballad, cedar, coral, echo, marin, sage, shimmer veya verse (en iyi marin ve cedar; fable, nova ve onyx marin ile okunur). Eski OpenAI modellerinde ayrıca fable, nova ve onyx vardır. Yerel: sunucunun modelinin sağladığı bir ses kimliği, örn. Kokoro için af_heart.",
+            "speed": "Oynatma hızı çarpanı, 0,25 ile 4,0 arası. 1,0 normal hızdır. gpt-realtime-2.1-mini en fazla 1,5 hızındadır.",
+            "instructions": "Sesin nasıl olması gerektiği, örn. ton veya tempo. Yalnızca OpenAI gpt-realtime-2.1-mini ve gpt-4o-mini-tts modelleri kullanır; diğerlerinde yok sayılır."
           }
         }
       },
@@ -235,6 +235,9 @@
             "sentinel_require_pin_for_level_increase": "Özerklik düzeyi artışları için PIN iste",
             "sentinel_autonomy_level": "Özerklik düzeyi",
             "sentinel_runtime_override_ttl_minutes": "Özerklik geçersiz kılma süresi (dakika)",
+            "sentinel_auto_exec_canary_mode": "Otomatik eylemlerin deneme çalıştırması",
+            "sentinel_auto_execute_allowed_services": "İzin verilen otomatik eylemler",
+            "sentinel_auto_execute_max_actions_per_hour": "Saatte en fazla otomatik eylem",
             "sentinel_daily_digest_enabled": "Günlük özet bildirimini etkinleştir",
             "sentinel_daily_digest_time": "Günlük özet saati (SS:DD:SN)",
             "sentinel_persistent_record": "Gönderilen her uyarının tam metnini Home Assistant bildirimlerinde de sakla",
@@ -250,7 +253,9 @@
             "sentinel_baseline_min_samples": "Sapma uyarıları tetiklenmeden önce gereken minimum örnek sayısı",
             "sentinel_baseline_sustained_minutes": "Döngüsel yük kapısı: Uyarı vermeden önce eşiğin üzerinde geçen dakika (0 = devre dışı)",
             "sentinel_appliance_power_threshold_w": "Cihaz güç kuralı: güç eşiği (W)",
-            "sentinel_appliance_duration_min": "Cihaz güç kuralı: uyarıdan önceki süre (dakika)"
+            "sentinel_appliance_duration_min": "Cihaz güç kuralı: uyarıdan önceki süre (dakika)",
+            "sentinel_away_plugs": "Herkes dışarıdayken izlenecek prizler",
+            "sentinel_away_plug_delay_min": "Priz kuralı: uyarıdan önce herkesin dışarıda olması gereken süre (dakika)"
           }
         },
         "setup_mode": {
@@ -396,8 +401,13 @@
       "options": {
         "0": "0 – Pasif (bulgu uyarısı yok)",
         "1": "1 – Bildir (varsayılan)",
-        "2": "2 – Bildir (otomatik eylemler: ileride)",
-        "3": "3 – Bildir (otomatik eylemler: ileride)"
+        "2": "2 – Bildir (otomatik eylemler: yalnızca deneme çalıştırması)",
+        "3": "3 – Bildir (otomatik eylemler: yalnızca deneme çalıştırması)"
+      }
+    },
+    "sentinel_auto_execute_allowed_services": {
+      "options": {
+        "switch_turn_off": "Herkes dışarıdayken açık kalan listedeki prizi kapat"
       }
     }
   },

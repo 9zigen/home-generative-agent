@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from dataclasses import replace
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
@@ -630,6 +632,42 @@ async def test_persistent_record_written_when_push_service_is_missing() -> None:
 
     assert [c["domain"] for c in hass.services.calls] == ["persistent_notification"]
     assert hass.services.calls[0]["data"]["message"] == _LONG_EXPLANATION
+    # The engine reads this to know the alert was still shown (#1194).
+    assert notifier.last_record_kept is True
+
+
+@pytest.mark.asyncio
+async def test_a_failed_record_or_no_record_is_not_reported_as_kept() -> None:
+    """last_record_kept is False when the record failed or was never made."""
+    options = {
+        CONF_NOTIFY_SERVICE: "notify.mobile_app_gone",
+        CONF_SENTINEL_PERSISTENT_RECORD: True,
+    }
+    notifier, hass, _suppression, _action_handler = _make_notifier(options)
+
+    async def _call(
+        domain: str, service: str, data: dict[str, Any] | None = None, **kwargs: Any
+    ) -> None:
+        del data, kwargs
+        raise ServiceNotFound(domain, service)
+
+    hass.services.async_call = _call  # type: ignore[method-assign]
+    notifier.last_record_kept = True  # left over from an earlier call
+
+    with pytest.raises(ServiceNotFound):
+        await notifier.async_notify(
+            _finding(anomaly_id="gone2"),
+            _minimal_snapshot(),  # type: ignore[arg-type]
+            _LONG_EXPLANATION,
+        )
+
+    assert notifier.last_record_kept is False
+
+    # Off by default: a later alert makes no record and says so.
+    plain, _hass, _s, _a = _make_notifier({CONF_NOTIFY_SERVICE: "notify.phone"})
+    plain.last_record_kept = True
+    await plain.async_notify(_finding(), _minimal_snapshot(), "Text.")  # type: ignore[arg-type]
+    assert plain.last_record_kept is False
 
 
 @pytest.mark.asyncio
@@ -1285,6 +1323,35 @@ async def test_async_notify_subtitle_is_friendly_type() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_held_batch_never_takes_another_recipients_push() -> None:
+    """The batch goes to one phone; a push for another one is sent now."""
+    options = {
+        CONF_NOTIFY_SERVICE: "notify.mobile_app_phone",
+        CONF_SENTINEL_AREA_NOTIFY_MAP: {"Kitchen": "notify.mobile_app_tablet"},
+    }
+
+    def _fake_async_call_later(_hass: Any, _delay: float, _cb: Any) -> Any:
+        return lambda: None
+
+    notifier, hass, _suppression, _action_handler = _make_notifier(options)
+    original = _notifier_mod.async_call_later
+    _notifier_mod.async_call_later = _fake_async_call_later  # type: ignore[assignment]
+    try:
+        for i in range(4):
+            f = _finding_with_severity("low", anomaly_id=f"phone{i}")
+            await notifier.async_notify(f, _minimal_snapshot(), f"msg {i}")  # type: ignore[arg-type]
+        kitchen = _finding_with_severity("low", anomaly_id="kitchen")
+        await notifier.async_notify(kitchen, _minimal_snapshot("Kitchen"), "k")  # type: ignore[arg-type]
+    finally:
+        _notifier_mod.async_call_later = original  # type: ignore[assignment]
+
+    # Three sent, the fourth held for the phone; the kitchen push not held.
+    assert [f.anomaly_id for f, _e, _s in notifier._held_batch] == ["phone3"]
+    assert len(hass.services.calls) == 4
+    assert hass.services.calls[-1]["service"] == "mobile_app_tablet"
+
+
+@pytest.mark.asyncio
 async def test_async_notify_batching_holds_after_rate_limit() -> None:
     """Send 4 low-severity notifications; first 3 dispatched; 4th held in _held_batch."""
     options = {CONF_NOTIFY_SERVICE: "notify.mobile_app_phone"}
@@ -1421,6 +1488,94 @@ async def test_async_notify_cooldown_suppresses_duplicate() -> None:
     # The engine audits a dropped repeat as not delivered.
     assert first is True
     assert second is False
+
+
+@pytest.mark.asyncio
+async def test_a_new_event_of_the_same_anomaly_is_not_a_repeat() -> None:
+    """A plug switched on again is pushed inside the repeat window (#789)."""
+    options = {CONF_NOTIFY_SERVICE: "notify.mobile_app_phone"}
+    notifier, hass, _suppression, _action_handler = _make_notifier(options)
+    snapshot = _minimal_snapshot()
+    first = _finding_with_severity("medium", anomaly_id="plug_abc")
+    again = dataclasses.replace(
+        first,
+        evidence={**first.evidence, "switched_on_again": {"switch.drier": "t1"}},
+    )
+
+    sent = [
+        await notifier.async_notify(finding, snapshot, "Drier on.")  # type: ignore[arg-type]
+        for finding in (first, again, again, first)
+    ]
+
+    # The new event goes out once; a repeat of it, or of the anomaly, is
+    # dropped like any other.
+    assert sent == [True, True, False, False]
+    assert len(hass.services.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_repeat_after_a_new_event_waits_from_its_push() -> None:
+    """The anomaly's repeat window restarts at the new event's push (#789)."""
+    options = {CONF_NOTIFY_SERVICE: "notify.mobile_app_phone"}
+    notifier, _hass, _suppression, _action_handler = _make_notifier(options)
+    first = _finding_with_severity("medium", anomaly_id="plug_abc")
+    again = dataclasses.replace(
+        first,
+        evidence={**first.evidence, "switched_on_again": {"switch.drier": "t1"}},
+    )
+    await notifier.async_notify(first, _minimal_snapshot(), "Drier on.")  # type: ignore[arg-type]
+    # The first push was long ago; the new event's push is now.
+    notifier._cooldown_times = {
+        key: at - timedelta(minutes=40) for key, at in notifier._cooldown_times.items()
+    }
+    await notifier.async_notify(again, _minimal_snapshot(), "Drier on.")  # type: ignore[arg-type]
+
+    assert await notifier.async_notify(first, _minimal_snapshot(), "Drier on.") is False  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_a_push_saying_what_sentinel_did_is_sent_inside_the_repeat_window() -> (
+    None
+):
+    """An action is never taken with nothing said (#789)."""
+    options = {CONF_NOTIFY_SERVICE: "notify.mobile_app_phone"}
+    notifier, hass, _suppression, _action_handler = _make_notifier(options)
+    snapshot = _minimal_snapshot()
+
+    f = _finding_with_severity("medium", anomaly_id="plug_abc")
+    await notifier.async_notify(f, snapshot, "Dryer on, nobody home.")  # type: ignore[arg-type]
+    second = await notifier.async_notify(
+        f,
+        snapshot,  # type: ignore[arg-type]
+        "Dryer on, nobody home.",
+        action_line="Sentinel ran switch.turn_off on Dryer.",
+        acted=True,
+    )
+
+    assert second is True
+    assert len(hass.services.calls) == 2
+    assert "Sentinel ran switch.turn_off" in hass.services.calls[-1]["data"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_dry_run_line_is_sent_inside_the_repeat_window() -> None:
+    """Shown when live execution's line would be, not held for 30 min (#1194)."""
+    options = {CONF_NOTIFY_SERVICE: "notify.mobile_app_phone"}
+    notifier, hass, _suppression, _action_handler = _make_notifier(options)
+    snapshot = _minimal_snapshot()
+
+    f = _finding_with_severity("medium", anomaly_id="plug_dry")
+    await notifier.async_notify(f, snapshot, "Dryer on, nobody home.")  # type: ignore[arg-type]
+    second = await notifier.async_notify(
+        f,
+        snapshot,  # type: ignore[arg-type]
+        "Dryer on, nobody home.",
+        canary_line="Dry run: Sentinel would have run switch.turn_off on Dryer.",
+    )
+
+    assert second is True
+    assert len(hass.services.calls) == 2
+    assert "Dry run" in hass.services.calls[-1]["data"]["message"]
 
 
 @pytest.mark.asyncio
@@ -2899,6 +3054,10 @@ async def test_async_notify_czech_title_and_subtitle() -> None:
     call = hass.services.calls[0]
     assert call["data"]["title"] == "Bezpečnostní výstraha"
     assert call["data"]["data"]["subtitle"] == "Zámek ponechán odemčený"
+    titles = [a["title"] for a in call["data"]["data"]["actions"]]
+    assert "Planý poplach" in titles
+    assert "Ztlumit trvale" in titles
+    assert not {"False Alarm", "Snooze Always", "Execute"} & set(titles)
 
 
 @pytest.mark.asyncio
@@ -3000,6 +3159,10 @@ async def test_snooze_confirmation_czech() -> None:
     assert call["data"]["title"] == "Potvrdit trvalé ztlumení"
     # The friendly type label inside the message is Czech too.
     assert "Otevřený vstup v nepřítomnosti" in call["data"]["message"]
+    # The buttons that guide the destructive choice are Czech too (#965).
+    actions = call["data"]["data"]["actions"]
+    assert [a["title"] for a in actions] == ["Potvrdit", "Zrušit"]
+    assert actions[0]["authenticationRequired"] is True
 
 
 @pytest.mark.asyncio
@@ -3474,6 +3637,8 @@ def test_build_actions_trust_device_is_primary_for_new_radio_devices() -> None:
     assert actions[0] == {
         "action": f"{ACTION_PREFIX}trust_nd1",
         "title": "Trust device",
+        # It mutes the device's alerts for good: iOS asks for Face ID first.
+        "authenticationRequired": True,
     }
     assert all("handoff" not in a["action"] for a in actions)
     assert len(actions) == 4
@@ -3503,7 +3668,11 @@ def test_trust_button_only_when_one_device_is_named(finding_type: str) -> None:
         )
 
     one = _build_actions(trust_finding(["router:a"]))
-    assert one[0] == {"action": f"{ACTION_PREFIX}trust_t1", "title": "Trust device"}
+    assert one[0] == {
+        "action": f"{ACTION_PREFIX}trust_t1",
+        "title": "Trust device",
+        "authenticationRequired": True,
+    }
     assert len(one) == 4
     # Several devices: no primary button at all. Ask Agent cannot trust
     # anything, so falling back to it would only mislead.
@@ -5343,3 +5512,64 @@ def test_every_supported_template_has_a_curated_label() -> None:
 
     missing = sorted(SUPPORTED_TEMPLATES - set(_notifier_mod._KNOWN_TYPE_LABEL_KEYS))
     assert missing == []
+
+
+@pytest.mark.parametrize(
+    ("finding_type", "below", "label"),
+    [
+        ("crawlspace_freeze_risk", True, "Sensor below threshold"),
+        ("crawlspace_freeze_risk", None, "Sensor above threshold"),
+        # A rule named after the template itself still gets its side.
+        ("sensor_threshold_condition", True, "Sensor below threshold"),
+    ],
+)
+def test_a_low_side_threshold_alert_does_not_say_above(
+    finding_type: str,
+    below: bool | None,  # noqa: FBT001
+    label: str,
+) -> None:
+    """The label followed the template, whatever side the rule watched (#958)."""
+    finding = AnomalyFinding(
+        anomaly_id="freeze-1",
+        type=finding_type,
+        severity="low",
+        confidence=0.7,
+        triggering_entities=["sensor.crawlspace_temperature"],
+        evidence={
+            "template_id": "sensor_threshold_condition",
+            **({"below": True} if below else {}),
+        },
+        suggested_actions=[],
+        is_sensitive=False,
+    )
+    assert _display_type(finding) == label
+
+
+def test_a_distance_finding_never_shows_two_equal_values() -> None:
+    """With no percentage, one decimal could show "30.0 vs usual 30.0" (#959)."""
+    finding = AnomalyFinding(
+        anomaly_id="pressure-1",
+        type="baseline_deviation",
+        severity="low",
+        confidence=0.7,
+        triggering_entities=["sensor.barometer"],
+        evidence={
+            "template_id": "baseline_deviation",
+            "entity_id": "sensor.barometer",
+            "unit_of_measurement": "inHg",
+            "device_class": "atmospheric_pressure",
+            "current_value": 30.04,
+            "baseline_value": 29.96,
+            "deviation_abs": 0.08,
+            "deviation_direction": "above",
+            "threshold_abs": 0.05,
+        },
+        suggested_actions=[],
+        is_sensitive=False,
+    )
+
+    message = _baseline_deviation_mobile_message(finding)
+
+    assert "30.04" in message
+    assert "29.96" in message
+    assert "%" not in message

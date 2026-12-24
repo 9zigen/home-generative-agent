@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, cast
+from typing import Any, cast, get_args
 
 import httpx
 import pytest
@@ -13,6 +13,16 @@ from langchain_core.tools import tool
 from langchain_openai.chat_models import base as lc_openai
 
 import custom_components.home_generative_agent as hga_component
+from custom_components.home_generative_agent.const import (
+    CHAT_MODEL_OPENAI_SUPPORTED,
+    RECOMMENDED_OPENAI_CHAT_MODEL,
+    RECOMMENDED_OPENAI_SENTINEL_MODEL,
+    RECOMMENDED_OPENAI_SUMMARIZATION_MODEL,
+    RECOMMENDED_OPENAI_VLM,
+    SENTINEL_MODEL_OPENAI_SUPPORTED,
+    SUMMARIZATION_MODEL_OPENAI_SUPPORTED,
+    VLM_OPENAI_SUPPORTED,
+)
 from custom_components.home_generative_agent.core.openai_client import (
     drop_reasoning_items,
 )
@@ -55,6 +65,48 @@ def test_models_that_need_the_responses_api(model: Any, *, responses: bool) -> N
     assert openai_uses_responses_api(model) is responses
 
 
+@pytest.mark.parametrize(
+    ("default", "supported", "expected"),
+    [
+        (RECOMMENDED_OPENAI_CHAT_MODEL, CHAT_MODEL_OPENAI_SUPPORTED, "gpt-6.1-terra"),
+        (RECOMMENDED_OPENAI_VLM, VLM_OPENAI_SUPPORTED, "gpt-6-luna"),
+        (
+            RECOMMENDED_OPENAI_SUMMARIZATION_MODEL,
+            SUMMARIZATION_MODEL_OPENAI_SUPPORTED,
+            "gpt-6-luna",
+        ),
+        (
+            RECOMMENDED_OPENAI_SENTINEL_MODEL,
+            SENTINEL_MODEL_OPENAI_SUPPORTED,
+            "gpt-6-luna",
+        ),
+    ],
+)
+def test_openai_defaults_are_offered_and_use_the_responses_api(
+    default: str, supported: Any, expected: str
+) -> None:
+    """Each OpenAI default is in its own dropdown list and runs on Responses."""
+    assert default == expected
+    assert default in get_args(supported)
+    assert openai_uses_responses_api(default) is True
+
+
+def test_retired_openai_models_are_not_offered() -> None:
+    """OpenAI shut these down (o4-mini, gpt-4.1-nano) or shuts them down 2026-12-11."""
+    offered = {
+        model
+        for supported in (
+            CHAT_MODEL_OPENAI_SUPPORTED,
+            VLM_OPENAI_SUPPORTED,
+            SUMMARIZATION_MODEL_OPENAI_SUPPORTED,
+            SENTINEL_MODEL_OPENAI_SUPPORTED,
+        )
+        for model in get_args(supported)
+    }
+    retired = {"gpt-5", "gpt-5-mini", "gpt-5-nano", "o4-mini", "gpt-4.1-nano"}
+    assert offered.isdisjoint(retired)
+
+
 def test_a_responses_model_sends_no_sampling_values() -> None:
     """OpenAI's reasoning models take only the default temperature and top_p."""
     assert openai_api_configurable("gpt-6-luna") == {
@@ -89,6 +141,9 @@ def test_other_chat_completions_models_keep_top_p(model: str) -> None:
         ("gpt-6.1-terra", False, {"reasoning_effort": "none"}),
         ("gpt-6-astra", False, {"reasoning_effort": "low"}),
         ("gpt-6.1-sol", False, {"reasoning_effort": "low"}),
+        ("gpt-6.2-astra", False, {"reasoning_effort": "low"}),
+        ("gpt-6.2-sol", False, {"reasoning_effort": "low"}),
+        ("gpt-6.2-sol", "none", {"reasoning_effort": "low"}),
         # GPT-6 has no minimal.
         ("gpt-6-luna", "minimal", {"reasoning_effort": "low"}),
         ("gpt-6-astra", "xhigh", {"reasoning_effort": "xhigh"}),

@@ -40,6 +40,7 @@ from custom_components.home_generative_agent.const import (
     ACT_SNOOZE_CANCEL,
     ACT_SNOOZE_CONFIRM,
     ACT_TRUST,
+    ACT_UNDO,
     ACTION_PREFIX,
     CONF_NOTIFY_SERVICE,
     CONF_SENTINEL_AREA_NOTIFY_MAP,
@@ -47,6 +48,7 @@ from custom_components.home_generative_agent.const import (
     CONF_SENTINEL_DAILY_DIGEST_TIME,
     CONF_SENTINEL_PERSISTENT_RECORD,
     CONF_SENTINEL_RESPONSE_LANGUAGE,
+    LOW_BATTERY_SENSORS_TEMPLATE,
     RECOMMENDED_SENTINEL_DAILY_DIGEST_ENABLED,
     RECOMMENDED_SENTINEL_DAILY_DIGEST_TIME,
     RECOMMENDED_SENTINEL_PERSISTENT_RECORD,
@@ -59,14 +61,22 @@ from custom_components.home_generative_agent.sentinel.hvac_context import (
     outdoor_reading,
 )
 from custom_components.home_generative_agent.sentinel.models import (
+    REVERSE_SERVICE,
     RULE_NAMED_TEMPLATES,
     SEMANTIC_KEY_SLUG_PREFIX,
     SEVERITY_RANK,
     enrolled_people,
     is_stranger_sighting,
     motion_subject,
+    occurrence_key,
     subject_entity,
     trust_device_ids,
+)
+from custom_components.home_generative_agent.sentinel.network_summaries import (
+    RENDERERS as LIST_SUMMARY_TYPES,
+)
+from custom_components.home_generative_agent.sentinel.network_summaries import (
+    render as render_list_summary,
 )
 from custom_components.home_generative_agent.sentinel.notifier_messages import (
     notif_language,
@@ -229,8 +239,13 @@ class SentinelNotifier:
         self._notification_times: list[datetime] = []
         self._held_batch: list[tuple[AnomalyFinding, str | None, str | None]] = []
         self._batch_cancel: Callable[[], None] | None = None
-        # Per-finding cooldown: anomaly_id -> time of last dispatch.
+        # Per-finding cooldown: occurrence key (the anomaly id, plus any new
+        # event of it) -> time of last dispatch.
         self._cooldown_times: dict[str, datetime] = {}
+        # True once the last async_notify call kept the alert's full-text
+        # record (#922). Read by the engine when the push itself then raised:
+        # the record is the copy the user can still see (#1194).
+        self.last_record_kept = False
         # Daily digest time-change unsubscribe handle.
         self._digest_unsub: Callable[[], None] | None = None
         # Set by stop(); see the batching branch of async_notify.
@@ -308,7 +323,7 @@ class SentinelNotifier:
     # Notification dispatch
     # ---------------------------------------------------------------------- #
 
-    async def async_notify(
+    async def async_notify(  # noqa: PLR0913
         self,
         finding: AnomalyFinding,
         snapshot: FullStateSnapshot,
@@ -316,6 +331,8 @@ class SentinelNotifier:
         *,
         also_line: str | None = None,
         canary_line: str | None = None,
+        action_line: str | None = None,
+        acted: bool = False,
     ) -> bool:
         """
         Send a proactive notification for *finding*.
@@ -330,12 +347,16 @@ class SentinelNotifier:
         * Appends *canary_line* (see ``canary_line``), what auto-execution
           would have run in canary mode. Such a push is not held either: a
           dry-run review relies on seeing every line.
+        * Appends *action_line* (see ``action_line``), what Sentinel did by
+          itself, and is not held either. With *acted*, every action ran, so
+          the push offers no Execute button to run them again (#789).
 
         Returns False when the push was dropped as a repeat of the same
         anomaly within the per-finding cooldown, so the audit does not count
         it as reaching the user. True when it was sent or held for the next
         batch; a batch still held when ``stop`` runs is sent then.
         """
+        self.last_record_kept = False
         # Register finding with the action handler so execute/handoff work.
         self._action_handler.register_finding(finding)
 
@@ -353,11 +374,11 @@ class SentinelNotifier:
             self._hass,
         )
         persistent_msg = _persistent_message(clean_explanation, finding, self._hass)
-        for line in (also_line, canary_line):
+        for line in (also_line, canary_line, action_line):
             if line:
                 mobile_msg = f"{mobile_msg}\n{line}"
                 persistent_msg = f"{persistent_msg}\n\n{escape_markdown(line)}"
-        actions = _build_actions(finding)
+        actions = _build_actions(finding, acted=acted, hass=self._hass)
 
         # Per-area routing.
         target_service = _resolve_notify_service(finding, snapshot, self._options)
@@ -366,11 +387,19 @@ class SentinelNotifier:
         now_dt = datetime.now()  # noqa: DTZ005
 
         # Per-finding cooldown: suppress if the same anomaly fired recently.
-        # High-severity always bypasses so security events are never silenced.
+        # High-severity always bypasses so security events are never silenced,
+        # and so does a push saying what Sentinel did: an action is never
+        # taken with nothing said (#789). A dry run's line too, so it is
+        # shown when live execution's would be (#1194).
         if severity != "high":
-            last_fired = self._cooldown_times.get(finding.anomaly_id)
+            # A new event of the same anomaly (a plug switched on again) is
+            # not a repeat of the push already sent (#789).
+            repeat_key = occurrence_key(finding)
+            last_fired = self._cooldown_times.get(repeat_key)
             if (
-                last_fired is not None
+                not action_line
+                and not canary_line
+                and last_fired is not None
                 and (now_dt - last_fired).total_seconds() < _FINDING_COOLDOWN_SECS
             ):
                 LOGGER.debug(
@@ -381,6 +410,9 @@ class SentinelNotifier:
                 return False
             # Record cooldown before the batch check so that batched findings
             # also consume their cooldown slot (prevents re-fire after flush).
+            self._cooldown_times[repeat_key] = now_dt
+            # The anomaly itself was told now too: a repeat of it without a
+            # new event waits from this push, not the one before (#789).
             self._cooldown_times[finding.anomaly_id] = now_dt
             # Prune entries older than 2x the cooldown window to bound memory.
             cutoff_cd = now_dt - timedelta(seconds=_FINDING_COOLDOWN_SECS * 2)
@@ -402,7 +434,11 @@ class SentinelNotifier:
                 and not self._stopped
                 and not also_line
                 and not canary_line
+                and not action_line
                 and finding.type not in CHANGE_ALERT_RULE_TYPES
+                # The batch goes to one recipient: a push for another one is
+                # sent now rather than to the wrong phone (per-area routing).
+                and all(svc == target_service for _f, _e, svc in self._held_batch)
             ):
                 # Rate limit exceeded — buffer this finding.  Hold the redacted
                 # explanation, never the raw one: with the full-text record on
@@ -440,7 +476,9 @@ class SentinelNotifier:
                 # here even with blocking=False, and then the record is the
                 # only copy of the alert (#922). The record is a side copy, so
                 # its own failure never stops the push.
-                await self._async_keep_record(finding, title, persistent_msg)
+                self.last_record_kept = await self._async_keep_record(
+                    finding, title, persistent_msg
+                )
             LOGGER.debug("Sending sentinel notification via %s.", target_service)
             await self._hass.services.async_call(domain, service, data, blocking=False)
         else:
@@ -473,7 +511,7 @@ class SentinelNotifier:
 
     async def _async_keep_record(
         self, finding: AnomalyFinding, title: str, message: str
-    ) -> None:
+    ) -> bool:
         """Create *finding*'s full-text record (#922); a failure only warns."""
         try:
             await self._async_create_record(finding, title, message)
@@ -484,6 +522,8 @@ class SentinelNotifier:
                 finding.anomaly_id,
                 type(err).__name__,
             )
+            return False
+        return True
 
     async def _async_create_record(
         self, finding: AnomalyFinding, title: str, message: str
@@ -795,8 +835,16 @@ class SentinelNotifier:
             ),
             "data": {
                 "actions": [
-                    {"action": confirm_action, "title": "Confirm"},
-                    {"action": cancel_action, "title": "Cancel"},
+                    {
+                        "action": confirm_action,
+                        "title": notif_msg(self._hass, "action_confirm"),
+                        # It mutes the alert for good: as Execute.
+                        "authenticationRequired": True,
+                    },
+                    {
+                        "action": cancel_action,
+                        "title": notif_msg(self._hass, "action_cancel"),
+                    },
                 ],
                 "tag": f"hga_sentinel_snooze_{finding.anomaly_id[:32]}",
             },
@@ -812,11 +860,18 @@ class SentinelNotifier:
 # ---------------------------------------------------------------------------
 
 
-def _build_actions(finding: AnomalyFinding) -> list[dict[str, Any]]:
+def _build_actions(
+    finding: AnomalyFinding,
+    *,
+    acted: bool = False,
+    hass: HomeAssistant | None = None,
+) -> list[dict[str, Any]]:
     """
     Build mobile action buttons for *finding*.
 
     Primary action (execute or ask) is first, then False Alarm, then snooze.
+    With *acted*, Sentinel already ran the finding's actions, so Execute is
+    not offered: a tap would run them again, outside the hourly limit (#789).
     """
     actions: list[dict[str, Any]] = []
 
@@ -826,7 +881,9 @@ def _build_actions(finding: AnomalyFinding) -> list[dict[str, Any]]:
         actions.append(
             {
                 "action": f"{ACTION_PREFIX}{ACT_TRUST}_{finding.anomaly_id}",
-                "title": "Trust device",
+                "title": notif_msg(hass, "action_trust_device"),
+                # It mutes alerts about the device for good: as Execute.
+                "authenticationRequired": True,
             }
         )
     elif finding.suggested_actions and finding.type not in _TRUST_DEVICE_TYPES:
@@ -837,28 +894,47 @@ def _build_actions(finding: AnomalyFinding) -> list[dict[str, Any]]:
             actions.append(
                 {
                     "action": f"{ACTION_PREFIX}handoff_{finding.anomaly_id}",
-                    "title": "Ask Agent",
+                    "title": notif_msg(hass, "action_ask_agent"),
                 }
             )
         elif "arm_alarm" in finding.suggested_actions:
             actions.append(
                 {
                     "action": f"{ACTION_PREFIX}execute_{finding.anomaly_id}",
-                    "title": "Arm Alarm",
+                    "title": notif_msg(hass, "action_arm_alarm"),
+                    # iOS asks for Face ID or the passcode first: the tap
+                    # acts, so a locked phone must not do it (#831 review).
+                    "authenticationRequired": True,
                 }
             )
-        else:
+        elif not acted:
             actions.append(
                 {
                     "action": f"{ACTION_PREFIX}execute_{finding.anomaly_id}",
-                    "title": "Execute",
+                    "title": notif_msg(hass, "action_execute"),
+                    # iOS asks for Face ID or the passcode first: the tap
+                    # acts, so a locked phone must not do it (#831 review).
+                    "authenticationRequired": True,
+                }
+            )
+        elif finding.actions and all(
+            action.service in REVERSE_SERVICE for action in finding.actions
+        ):
+            # Everything Sentinel did can be put back by one tap.
+            actions.append(
+                {
+                    "action": f"{ACTION_PREFIX}{ACT_UNDO}_{finding.anomaly_id}",
+                    "title": notif_msg(hass, "action_undo"),
+                    # iOS asks for Face ID or the passcode first: the tap
+                    # acts, so a locked phone must not do it (#831 review).
+                    "authenticationRequired": True,
                 }
             )
 
     actions.append(
         {
             "action": f"{ACTION_PREFIX}dismiss_{finding.anomaly_id}",
-            "title": "False Alarm",
+            "title": notif_msg(hass, "action_false_alarm"),
         }
     )
     if finding.evidence.get(SEEN_WHILE_SILENCED):
@@ -870,11 +946,11 @@ def _build_actions(finding: AnomalyFinding) -> list[dict[str, Any]]:
         [
             {
                 "action": f"{ACTION_PREFIX}{ACT_SNOOZE_24H}_{finding.anomaly_id}",
-                "title": "Snooze 24 h",
+                "title": notif_msg(hass, "action_snooze_24h"),
             },
             {
                 "action": f"{ACTION_PREFIX}{ACT_SNOOZE_ALWAYS}_{finding.anomaly_id}",
-                "title": "Snooze Always",
+                "title": notif_msg(hass, "action_snooze_always"),
             },
         ]
     )
@@ -1018,7 +1094,8 @@ _KNOWN_TYPE_LABEL_KEYS = {
     "zwave_inclusion_active": "type_zwave_inclusion_active",
     "radio_coordinator_update_pending": "type_radio_coordinator_update_pending",
     "appliance_power_duration": "type_appliance_power_duration",
-    "low_battery_sensors": "type_low_battery_sensors",
+    "plug_on_while_away": "type_plug_on_while_away",
+    LOW_BATTERY_SENSORS_TEMPLATE: "type_low_battery_sensors",
     "entity_state_duration": "type_entity_state_duration",
     "motion_detected_at_night_while_alarm_disarmed": (
         "type_motion_detected_at_night_while_alarm_disarmed"
@@ -1040,6 +1117,10 @@ _KNOWN_TYPE_LABEL_KEYS = {
     "unavailable_sensors_while_home": "type_unavailable_sensors_while_home",
     "unknown_person_camera_no_home": "type_unknown_person_camera_no_home",
     "unknown_person_camera_when_home": "type_unknown_person_camera_when_home",
+    "unknown_person_camera_night_home": "type_unknown_person_camera_night_home",
+    "camera_missing_snapshot_night_home": "type_camera_missing_snapshot_night_home",
+    "phone_battery_low_at_night_home": "type_phone_battery_low_at_night_home",
+    "vehicle_detected_near_camera_home": "type_vehicle_detected_near_camera_home",
     "unlocked_lock_when_home": "type_unlocked_lock_when_home",
     "unlocked_lock_while_away": "type_unlocked_lock_while_away",
 }
@@ -1054,9 +1135,16 @@ def _display_type(finding: AnomalyFinding, hass: HomeAssistant | None = None) ->
     template label so notifications never show raw candidate slugs
     (issue #516 review).
     """
+    template_id = str(finding.evidence.get("template_id") or "")
+    if (
+        template_id == "sensor_threshold_condition"
+        and finding.evidence.get("below") is True
+    ):
+        # A low-side rule (#958): "above threshold" would say the opposite.
+        # Before the type lookup, which a rule named after the template hits.
+        return notif_msg(hass, "type_sensor_threshold_condition_below")
     if finding.type in _KNOWN_TYPE_LABEL_KEYS:
         return notif_msg(hass, _KNOWN_TYPE_LABEL_KEYS[finding.type])
-    template_id = str(finding.evidence.get("template_id") or "")
     if template_id in _KNOWN_TYPE_LABEL_KEYS:
         if template_id in RULE_NAMED_TEMPLATES and not finding.type.startswith(
             SEMANTIC_KEY_SLUG_PREFIX
@@ -1207,6 +1295,46 @@ def _appliance_power_duration_mobile_message(
         note=note or "",
     )
     return _cap_keeping_note(msg, note, cap)
+
+
+def _plug_on_while_away_mobile_message(
+    finding: AnomalyFinding,
+    hass: HomeAssistant | None = None,
+    cap: int | None = MAX_MOBILE_MESSAGE_CHARS,
+) -> str:
+    """Return fixed copy for plug_on_while_away: which plugs, how long away."""
+    ev = finding.evidence
+    names = [
+        str(name).strip()
+        for name in ev.get("friendly_names") or []
+        if isinstance(name, str) and name.strip()
+    ] or [_friendly_entity(entity_id) for entity_id in finding.triggering_entities]
+    away_min = ev.get("away_min")
+    minutes = int(away_min) if isinstance(away_min, (int, float)) else 0
+
+    def _message(shown: list[str]) -> str:
+        listed = ", ".join(shown)
+        if len(shown) < len(names):
+            listed += f" +{len(names) - len(shown)}"
+        return notif_msg(
+            hass,
+            "body_plugs_on_while_away" if len(names) > 1 else "body_plug_on_while_away",
+            plugs=listed,
+            minutes=minutes,
+        )
+
+    # Fewer names rather than the end cut off: the time away must survive.
+    msg = _message(names)
+    for count in range(len(names) - 1, 0, -1):
+        if cap is None or len(msg) <= cap:
+            break
+        msg = _message(names[:count])
+    if cap is not None and len(msg) > cap:
+        # One name too long by itself: shorten the name, keep the sentence.
+        over = len(msg) - cap + 1
+        names = [names[0][: max(1, len(names[0]) - over)] + "…", *names[1:]]
+        msg = _message(names[:1])
+    return msg if cap is None else msg[:cap].rstrip()
 
 
 def _cap_keeping_note(msg: str, note: str | None, cap: int | None) -> str:
@@ -1666,7 +1794,7 @@ def _alarm_disarmed_open_entry_mobile_message(
     return msg[:MAX_MOBILE_MESSAGE_CHARS].rstrip()
 
 
-def _baseline_deviation_mobile_message(
+def _baseline_deviation_mobile_message(  # noqa: PLR0915
     finding: AnomalyFinding,
     hass: HomeAssistant | None = None,
     cap: int | None = MAX_MOBILE_MESSAGE_CHARS,
@@ -1732,6 +1860,11 @@ def _baseline_deviation_mobile_message(
     if have_values:
         cur = round(cur_f, 1)
         base = round(base_f, 1)
+        if cur == base and cur_f != base_f:
+            # A finding by distance carries no percentage, and in a coarse
+            # unit (bar, inHg) one decimal can show both values alike.
+            cur = round(cur_f, 3)
+            base = round(base_f, 3)
         pct = ""
         if pct_val is not None:
             pct_key = (
@@ -1822,6 +1955,14 @@ _TYPE_MOBILE_FORMATTERS: dict[str, Any] = {
     "alarm_disarmed_during_external_threat": _alarm_disarmed_mobile_message,
     "appliance_power_duration": _appliance_power_duration_mobile_message,
     "pet_detected_at_night_no_occupancy": _pet_mobile_message,
+    "plug_on_while_away": _plug_on_while_away_mobile_message,
+}
+
+
+# Fixed copy a persistent record uses in full when there is no explanation.
+_FULL_TEXT_FORMATTERS: dict[str, Any] = {
+    "appliance_power_duration": _appliance_power_duration_mobile_message,
+    "plug_on_while_away": _plug_on_while_away_mobile_message,
 }
 
 
@@ -1922,6 +2063,99 @@ def _security_device_summary(
     return printable(text)
 
 
+# Network / HA-security rules whose sentence has no figures (#956): the rule
+# builds its stored English from the same template, so a re-render in the
+# notification language never says more or less than the rule did.
+_FIXED_NETWORK_SUMMARY_KEYS: dict[str, str] = {
+    "ha_cloud_remote_ui_enabled": "summary_ha_cloud_remote_ui_enabled",
+    "ha_failed_logins": "summary_ha_failed_logins",
+    "ha_trusted_networks_bypass_login": "summary_ha_trusted_networks_bypass_login",
+    "network_public_ip_changed": "summary_network_public_ip_changed",
+    "network_wpa3_disabled": "summary_network_wpa3_disabled",
+    "network_ddns_enabled": "summary_network_ddns_enabled",
+}
+_HTTP_BAN_SUMMARY_KEYS: dict[str, str] = {
+    "ip_ban_disabled": "summary_ha_ip_ban_disabled",
+    "no_login_threshold": "summary_ha_no_login_threshold",
+}
+
+
+def _away_flag(finding: AnomalyFinding) -> bool | None:
+    """Return the rule's display-only presence flag, or None when not stored."""
+    away = finding.evidence.get("nobody_home")
+    return away if isinstance(away, bool) else None
+
+
+def _localized_network_summary(  # noqa: PLR0911, PLR0912
+    finding: AnomalyFinding, hass: HomeAssistant | None
+) -> str | None:
+    """
+    Re-render a network / HA-security sentence in the notification language.
+
+    Each branch reads only the keys its rule stores. None when they are
+    missing or malformed (a finding persisted by an older version), and the
+    caller falls back to the stored English summary.
+    """
+    ev = finding.evidence
+    ftype = finding.type
+    if ev.get("template_id"):
+        # A dynamic rule's type is its candidate id, which may spell a
+        # built-in rule's name (``network_ddns_enabled`` watching DDNS off):
+        # only the built-in rules store a sentence these templates match.
+        return None
+    if ev.get(SEEN_WHILE_SILENCED):
+        # An owed replay (#799): its summary is the rule's sentence behind a
+        # "Seen while ... may have been undone" note the template lacks.
+        return None
+    if ftype == "security_device_unavailable":
+        return _security_device_summary(finding, hass)
+    if ftype in LIST_SUMMARY_TYPES:
+        return render_list_summary(ftype, ev, hass)
+    if ftype in _FIXED_NETWORK_SUMMARY_KEYS:
+        return notif_msg(hass, _FIXED_NETWORK_SUMMARY_KEYS[ftype])
+    if ftype == "ha_http_proxy_misconfigured":
+        key = _HTTP_BAN_SUMMARY_KEYS.get(str(ev.get("reason") or ""))
+        return notif_msg(hass, key) if key else None
+    if ftype == "network_guest_network_idle":
+        days = ev.get("idle_days")
+        if not isinstance(days, int) or isinstance(days, bool):
+            return None
+        category = notif_plural_category(days)
+        return notif_msg(
+            hass, f"summary_network_guest_network_idle_{category}", days=days
+        )
+    if ftype == "network_protection_disabled":
+        return notif_msg(
+            hass,
+            "summary_network_protection_and_ads_disabled"
+            if ev.get("ad_blocking_enabled") is False
+            else "summary_network_protection_disabled",
+        )
+    if ftype == "zwave_inclusion_active":
+        away = _away_flag(finding)
+        if away is None:
+            return None
+        return notif_msg(
+            hass,
+            "summary_zwave_inclusion_active_away"
+            if away
+            else "summary_zwave_inclusion_active",
+        )
+    if ftype == "zigbee_permit_join_open":
+        away = _away_flag(finding)
+        ids = ev.get("entity_ids")
+        if away is None or not isinstance(ids, list) or not ids:
+            return None
+        return notif_msg(
+            hass,
+            "summary_zigbee_permit_join_open_away"
+            if away
+            else "summary_zigbee_permit_join_open",
+            ids=", ".join(str(entity_id) for entity_id in ids),
+        )
+    return None
+
+
 def _service_key(target: str) -> str:
     """Return *target* as ``domain.service``; a bare name is a notify service."""
     domain, _, service = target.partition(".")
@@ -1946,10 +2180,8 @@ def _network_summary(
     """
     if not _is_network_finding(finding):
         return None
-    if finding.type == "security_device_unavailable" and (
-        localized := _security_device_summary(finding, hass)
-    ):
-        return localized
+    if localized := _localized_network_summary(finding, hass):
+        return printable(localized)
     summary = str(finding.evidence.get("summary") or "").strip()
     return summary or None
 
@@ -2533,14 +2765,20 @@ def _name_owners(
     return owners
 
 
-def canary_line(actions: list[FindingAction], hass: HomeAssistant | None) -> str:
+def canary_line(
+    actions: list[FindingAction],
+    hass: HomeAssistant | None,
+    *,
+    away_min: int | None = None,
+) -> str:
     """
     Return the line naming what auto-execution would have run (#783).
 
     Canary mode records the decision without acting; this puts it in the
     notification, where a user reviewing Sentinel before turning execution
     on reads it. The devices are the actions' own targets, named as Home
-    Assistant names them.
+    Assistant names them, then how long everyone has been away when
+    *away_min* is given (#789).
     """
     states = getattr(hass, "states", None)
     # One sentence per service, each with its own devices: two services on
@@ -2553,11 +2791,119 @@ def canary_line(actions: list[FindingAction], hass: HomeAssistant | None) -> str
             hass,
             "canary_would_run",
             actions=service,
-            targets=", ".join(_canary_names(dict.fromkeys(entity_ids), states))
-            or notif_msg(hass, "fallback_unknown_entity"),
+            # The time away once, after the first devices named.
+            targets=_targets(
+                entity_ids, states, hass, away_min=away_min if index == 0 else None
+            ),
         )
-        for service, entity_ids in by_service.items()
+        for index, (service, entity_ids) in enumerate(by_service.items())
     )
+
+
+# How the engine words the error of a call it never made: a target gone
+# since the gate, a condition that no longer holds, a malformed action.
+# Devices the action line names per service; the rest are counted. A push
+# payload is small, and the audit record lists every target.
+_ACTION_LINE_MAX_NAMES = 6
+_NEVER_CALLED_PREFIXES = ("not called", "not a targeted service call")
+
+
+def call_was_made(result: Mapping[str, Any]) -> bool:
+    """
+    Return True when the call of one action *result* was made (#789).
+
+    Answered, failed or unanswered: each may have acted. A call refused
+    before it was made (``stopped``, or an error the engine words as never
+    called) did nothing.
+    """
+    return result.get("status") in {"ok", "error", "timeout"} and not str(
+        result.get("error") or ""
+    ).startswith(_NEVER_CALLED_PREFIXES)
+
+
+def any_call_made(outcome: Mapping[str, Any] | None) -> bool:
+    """Return True when any call of *outcome* was made (``call_was_made``)."""
+    return outcome is not None and any(
+        call_was_made(result) for result in outcome.get("actions") or []
+    )
+
+
+def action_line(
+    outcome: Mapping[str, Any],
+    hass: HomeAssistant | None,
+    *,
+    away_min: int | None = None,
+) -> str | None:
+    """
+    Return the line saying what Sentinel did by itself, or None (#789).
+
+    With *away_min*, the devices are followed by how long everyone has been
+    away: why now.
+
+    One sentence per service for the calls that ran, one for those whose
+    target does not show the change afterwards, and one for those that failed
+    or got no answer, which may or may not have acted. A call that was never
+    made is not mentioned: the alert stands as it is.
+    """
+    states = getattr(hass, "states", None)
+    lines: list[str] = []
+    # Said once, after the devices of the first sentence.
+    away_left = away_min
+    for key, statuses in (
+        ("action_ran", {"ok"}),
+        ("action_unconfirmed", {"ok"}),
+        ("action_tried", {"error", "timeout"}),
+    ):
+        by_service: dict[str, list[str]] = {}
+        for result in outcome.get("actions", []):
+            if result.get("status") in statuses and call_was_made(result):
+                # A call that was answered, with a target that does not show
+                # the change, is said apart from the ones that do.
+                unconfirmed = set(result.get("not_confirmed") or ())
+                ids = [
+                    entity_id
+                    for entity_id in result["entity_ids"]
+                    if key == "action_tried"
+                    or (entity_id in unconfirmed) == (key == "action_unconfirmed")
+                ]
+                if ids:
+                    by_service.setdefault(result["service"], []).extend(ids)
+        for service, ids in by_service.items():
+            lines.append(
+                notif_msg(
+                    hass,
+                    key,
+                    actions=service,
+                    targets=_targets(ids, states, hass, away_min=away_left),
+                )
+            )
+            away_left = None
+    return " ".join(lines) or None
+
+
+def _targets(
+    entity_ids: list[str],
+    states: Any,
+    hass: HomeAssistant | None,
+    *,
+    away_min: int | None = None,
+) -> str:
+    """
+    Return the action line's device names: the first few and a count.
+
+    Then, with *away_min*, how long everyone has been away.
+    """
+    names = _canary_names(dict.fromkeys(entity_ids), states)
+    if not names:
+        text = notif_msg(hass, "fallback_unknown_entity")
+    else:
+        text = ", ".join(names[:_ACTION_LINE_MAX_NAMES])
+        more = len(names) - _ACTION_LINE_MAX_NAMES
+        if more > 0:
+            text = f"{text}, {notif_msg(hass, 'also_more', count=more)}"
+    if away_min is not None:
+        text = notif_msg(hass, "line_away", targets=text, minutes=away_min)
+    return text
 
 
 def _canary_names(entity_ids: Iterable[str], states: Any) -> list[str]:
@@ -2654,10 +3000,8 @@ def _persistent_message(
             return escape_markdown(text)
 
     # The record is the full text: no push length cap.
-    if finding.type == "appliance_power_duration":
-        return escape_markdown(
-            _appliance_power_duration_mobile_message(finding, hass, cap=None)
-        )
+    if (full_text := _FULL_TEXT_FORMATTERS.get(finding.type)) is not None:
+        return escape_markdown(full_text(finding, hass, cap=None))
     if hvac_explained_by(finding.evidence) is not None:
         # A power deviation heating or cooling explains: the same body as the
         # push, so the record says why too (#922).

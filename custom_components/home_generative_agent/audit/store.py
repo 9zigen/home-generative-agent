@@ -56,6 +56,7 @@ _V2_FIELD_DEFAULTS: dict[str, Any] = {
     # action_policy_path was present in async_append_finding but missing from
     # _V2_FIELD_DEFAULTS, so v1→v2 migration did not backfill it.
     "action_policy_path": None,
+    "action_block_reason": None,
 }
 
 
@@ -80,14 +81,60 @@ def _now_iso() -> str:
 # nothing, so it gets no extra protection; protecting those let them pile up
 # until every new finding was dropped on arrival.
 _ACTED_STATUSES = frozenset(
-    {"success", "partial", "error", "agent_called", "event_fired", "trusted"}
+    {
+        "success",
+        "partial",
+        "error",
+        "agent_called",
+        "event_fired",
+        # An Execute tap that made a finding's own calls (#789); one that
+        # failed may still have acted.
+        "executed",
+        "execute_failed",
+        "trusted",
+        "undone",
+        "undo_failed",
+    }
 )
 
 
+# An automatic action's outcome when no call was made.
+NOT_TRIED_STATUSES = frozenset({"stopped", "no_actions"})
+
+
 def _acted(record: dict[str, Any]) -> bool:
-    """Return True when the record's action changed something in the home."""
+    """
+    Return True when the record's action changed something in the home.
+
+    Sentinel's own action, the user's tap on an alert whose automatic
+    action is kept on record beside it (``response_outcome``), or an Undo
+    of that action (``undo_outcome``, #789).
+    """
+    return any(
+        isinstance(outcome, dict) and outcome.get("status") in _ACTED_STATUSES
+        for outcome in (
+            record.get("action_outcome"),
+            record.get("response_outcome"),
+            record.get("undo_outcome"),
+        )
+    )
+
+
+def _automatic(record: dict[str, Any]) -> bool:
+    """
+    Return True when the record's outcome is that of an automatic action.
+
+    One that was tried: an outcome with every call refused ("stopped") did
+    nothing, and a tap on that alert is recorded like any other.
+    """
     outcome = record.get("action_outcome")
-    return isinstance(outcome, dict) and outcome.get("status") in _ACTED_STATUSES
+    return (
+        isinstance(outcome, dict)
+        and isinstance(outcome.get("actions"), list)
+        and outcome.get("status") not in NOT_TRIED_STATUSES
+        and record.get("execution_id") is not None
+        and outcome.get("execution_id") == record.get("execution_id")
+    )
 
 
 def _answers(record: dict[str, Any], anomaly_id: str) -> bool:
@@ -142,6 +189,9 @@ def _relabel_downstream_suppressed(record: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
+_V2_LATE_FIELDS = ("action_block_reason",)
+
+
 def _migrate_record(record: dict[str, Any]) -> dict[str, Any]:
     """Backfill missing v2 fields into a raw record dict (in-place, returns it)."""
     record_version = record.get("version", 1)
@@ -149,6 +199,10 @@ def _migrate_record(record: dict[str, Any]) -> dict[str, Any]:
         for field_name, default in _V2_FIELD_DEFAULTS.items():
             record.setdefault(field_name, default)
         record["version"] = 2
+    # Added to version 2 after records of it were written: backfilled on
+    # every load, so a reader finds the key on old records too.
+    for field_name in _V2_LATE_FIELDS:
+        record.setdefault(field_name, None)
     return _relabel_downstream_suppressed(record)
 
 
@@ -245,10 +299,12 @@ class AuditStore:
         rule_version: str | None = None,
         autonomy_level_at_decision: str | None = None,
         action_policy_path: str | None = None,
+        action_block_reason: str | None = None,
         action_outcome: dict[str, Any] | None = None,
         shown_anomaly_id: str | None = None,
         named_anomaly_ids: list[str] | None = None,
         constituent_reasons: Mapping[str, str] | None = None,
+        defer_save: bool = False,
     ) -> None:
         """
         Append a finding audit record.
@@ -257,7 +313,9 @@ class AuditStore:
         showed (its buttons answer for it alone) and *named_anomaly_ids* the
         partners its "Also: ..." line named. *constituent_reasons* maps each
         constituent's anomaly id to its own suppression reason code, so a
-        push that left a partner out says why (issue #732).
+        push that left a partner out says why (issue #732). With
+        *defer_save* the record is kept in memory and written with the next
+        save, so the caller is not suspended here.
         """
         if self._refuses("finding record"):
             return
@@ -289,11 +347,75 @@ class AuditStore:
             rule_version=rule_version,
             autonomy_level_at_decision=autonomy_level_at_decision,
             action_policy_path=action_policy_path,
+            action_block_reason=action_block_reason,
         )
         self._records.append(record.__dict__)
         if len(self._records) > self._max_records:
             self._evict_one()
-        await self._async_persist(now=action_outcome is not None)
+        await self._async_persist(now=action_outcome is not None and not defer_save)
+
+    async def async_complete_action_record(
+        self,
+        execution_id: str,
+        explanation: str | None,
+        suppression_reason_code: str,
+        *,
+        named_anomaly_ids: list[str] | None = None,
+        action_outcome: dict[str, Any] | None = None,
+    ) -> bool:
+        """
+        Finish the record of an automatic action once its alert went out.
+
+        *action_outcome* replaces the one recorded early when it has since
+        learned more (whether the targets show the change).
+
+        The record is written as soon as the action ran, before the
+        explanation and the push, so a stop in between cannot lose it (#789).
+        Returns False when no such record exists; the caller then appends.
+        """
+        if self._refuses("action record"):
+            return True
+        for record in reversed(self._records):
+            if record.get("execution_id") == execution_id and _automatic(record):
+                notification = record.setdefault("notification", {})
+                notification["explanation"] = explanation
+                notification["notified_at"] = _now_iso()
+                if named_anomaly_ids:
+                    notification["named_anomaly_ids"] = list(named_anomaly_ids)
+                record["suppression_reason_code"] = suppression_reason_code
+                if action_outcome is not None:
+                    record["action_outcome"] = action_outcome
+                await self._async_persist(now=True)
+                return True
+        return False
+
+    def action_record(self, anomaly_id: str) -> dict[str, Any] | None:
+        """
+        Return the newest record of an automatic action on *anomaly_id*'s alert.
+
+        The record itself, for the Undo button: what Sentinel called, on what,
+        and whether a tap already answered it. None when Sentinel did nothing.
+        """
+        for record in reversed(self._records):
+            if _answers(record, anomaly_id) and _automatic(record):
+                return record
+        return None
+
+    async def async_record_undo(
+        self, record: dict[str, Any], response: dict[str, Any], outcome: dict[str, Any]
+    ) -> None:
+        """
+        Write an Undo's outcome on the record of the action it put back.
+
+        On *record* itself, as ``action_record`` returned it, and in a field
+        of its own: a later tap on the same alert writes its response beside
+        it, and the Undo stays on record (it is what stops a second one).
+        """
+        if self._refuses("undo"):
+            return
+        record["undo_outcome"] = outcome
+        record["undo_response"] = {**response, "responded_at": _now_iso()}
+        await self._async_persist(now=True)
 
     def _evict_one(self) -> None:
         """
@@ -375,8 +497,29 @@ class AuditStore:
         match = notified_match or unknown_match or suppressed_match
         if match is None:
             return
+        kept = match.get("response_outcome" if _automatic(match) else "action_outcome")
+        if (
+            isinstance(kept, dict)
+            and kept.get("status") in _ACTED_STATUSES
+            and (outcome or {}).get("status") not in _ACTED_STATUSES
+        ):
+            # A later tap on a push already answered by one that acted (a
+            # second phone, a False Alarm after Execute): what was done stays
+            # on record, with its calls and its place in the KPIs (#789).
+            LOGGER.info(
+                "Kept the action already on record for %s; a later %s tap "
+                "changed nothing.",
+                anomaly_id,
+                (response or {}).get("action", "unknown"),
+            )
+            return
         match["user_response"] = response
-        match["action_outcome"] = outcome
+        if _automatic(match):
+            # What Sentinel did by itself stays on record; the tap's own
+            # outcome is kept beside it, not over it (#789).
+            match["response_outcome"] = outcome
+        else:
+            match["action_outcome"] = outcome
         match.setdefault("notification", {})["responded_at"] = _now_iso()
         await self._async_persist(now=True)
 

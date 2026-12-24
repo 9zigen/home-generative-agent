@@ -51,10 +51,12 @@ from ..const import (  # noqa: TID252
     CONF_FEATURE_MODEL_REASONING_BY_MODEL,
     CONF_FEATURE_MODEL_TEMPERATURE,
     CONF_FEATURE_MODEL_TOP_P,
+    CONF_FEATURE_PROVIDER_DEPLOYMENT,
     CONF_VECTORS_BOOTSTRAPPED,
     EMBEDDING_MODEL_DIMS,
     FEATURE_CATEGORY_MAP,
     FEATURE_DEFS,
+    FORMER_OLLAMA_MODELS,
     KEEPALIVE_MAX_SECONDS,
     KEEPALIVE_SENTINEL,
     MODEL_CATEGORY_SPECS,
@@ -80,12 +82,14 @@ from ..core.db_utils import build_postgres_uri  # noqa: TID252
 from ..core.embedding_model_guard import async_store_vector_dims  # noqa: TID252
 from ..core.subentry_resolver import (  # noqa: TID252
     build_database_uri_from_entry,
+    get_model_provider_subentries,
     with_implied_capabilities,
 )
 from ..core.utils import (  # noqa: TID252
     CannotConnectError,
     InvalidAuthError,
     db_uri_is_well_formed,
+    default_ollama_model,
     fetch_ollama_models,
     format_embedding_dims,
     list_ollama_models,
@@ -93,6 +97,7 @@ from ..core.utils import (  # noqa: TID252
     ollama_embedding_dims,
     ollama_model_installed,
     ollama_provider_settings_url,
+    pick_ollama_default,
     redact_url,
     validate_db_uri,
 )
@@ -649,6 +654,14 @@ class FeatureSubentryFlow(ConfigSubentryFlow):
         }
         if fallback_provider_ids:
             payload[CONF_FEATURE_FALLBACK_PROVIDER_IDS] = fallback_provider_ids
+        # Saved with the assignment, not only by the next setup: a disabled
+        # entry is not set up after a save, and the provider may be deleted
+        # before it is (#1216).
+        provider = get_model_provider_subentries(None, self._get_entry()).get(
+            provider_id or ""
+        )
+        if provider is not None:
+            payload[CONF_FEATURE_PROVIDER_DEPLOYMENT] = provider.deployment
         return payload
 
     async def async_step_user(
@@ -787,6 +800,9 @@ class FeatureSubentryFlow(ConfigSubentryFlow):
             provider_id = provider_opts[0]["value"]
             provider_type = _provider_type_for_id(entry, provider_id)
             model_data = _default_model_data(category, provider_type)
+            if provider_type == "ollama" and category in FORMER_OLLAMA_MODELS:
+                # Left unsaved: setup picks the default the server has (#1107).
+                model_data.pop(CONF_FEATURE_MODEL_NAME, None)
             payload = self._feature_payload(feature_type, provider_id, model_data, {})
             existing = _feature_subentry(entry, feature_type)
             if existing is None:
@@ -1217,6 +1233,12 @@ class FeatureSubentryFlow(ConfigSubentryFlow):
                     self._ollama_model_cache[ollama_url] = cached
                 if cached:
                     model_options = cached
+                # With no answer now, what setup last saw there decides (#1107).
+                defaults[CONF_FEATURE_MODEL_NAME] = (
+                    pick_ollama_default(category or "", cached)
+                    if cached
+                    else default_ollama_model(category or "", ollama_url)
+                )
         fallback_opts = _fallback_provider_options(entry, category or "", provider_id)
         fallback_defaults = [
             fid
@@ -1284,7 +1306,7 @@ class FeatureSubentryFlow(ConfigSubentryFlow):
             keepalive_default = existing_model.get(
                 CONF_FEATURE_MODEL_KEEPALIVE
             ) or defaults.get(CONF_FEATURE_MODEL_KEEPALIVE)
-            if keepalive_default is not None:
+            if keepalive_default is not None and category != "embedding":
                 schema[
                     vol.Optional(
                         CONF_FEATURE_MODEL_KEEPALIVE,
@@ -1295,6 +1317,29 @@ class FeatureSubentryFlow(ConfigSubentryFlow):
                         min=KEEPALIVE_SENTINEL,
                         max=KEEPALIVE_MAX_SECONDS,
                         step=1,
+                    )
+                )
+
+            if category == "embedding":
+                # Empty until set (#1151): no keep-alive is sent then, so the
+                # server's own default (or OLLAMA_KEEP_ALIVE) applies, and a
+                # save for another reason changes nothing. A box, since a
+                # slider cannot be left empty; zero is a value, shown as one.
+                schema[
+                    vol.Optional(
+                        CONF_FEATURE_MODEL_KEEPALIVE,
+                        description={
+                            "suggested_value": existing_model.get(
+                                CONF_FEATURE_MODEL_KEEPALIVE
+                            )
+                        },
+                    )
+                ] = NumberSelector(
+                    NumberSelectorConfig(
+                        min=KEEPALIVE_SENTINEL,
+                        max=KEEPALIVE_MAX_SECONDS,
+                        step=1,
+                        mode=NumberSelectorMode.BOX,
                     )
                 )
 
@@ -1321,10 +1366,15 @@ class FeatureSubentryFlow(ConfigSubentryFlow):
             # model (#757) or one of the wrong vector size (#755) only shows up
             # as failed writes on every memory search and a failed tool index.
             error, placeholders = refusal
+            shown = dict(user_input)
+            if category == "embedding":
+                # A cleared keep-alive is not in the input, and a key that is
+                # not there leaves the stored value in the field (#1151).
+                shown.setdefault(CONF_FEATURE_MODEL_KEEPALIVE, None)
             return self.async_show_form(
                 step_id="feature_model",
                 data_schema=self.add_suggested_values_to_schema(
-                    vol.Schema(schema), user_input
+                    vol.Schema(schema), shown
                 ),
                 errors={"base": error},
                 description_placeholders={

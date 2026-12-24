@@ -137,7 +137,7 @@
         },
         "model": {
           "title": "模型和高级选项",
-          "description": "选择模型以及可选的高级设置。",
+          "description": "选择模型以及可选的高级设置。\n\n仅适用于 OpenAI 提供方：OpenAI 将于 2027-02-26 停用其转写模型 gpt-4o-mini-transcribe、gpt-4o-transcribe 和 whisper-1。仍保存其中某个模型的提供方会在前一天改用 gpt-transcribe。“翻译为英文”将随 whisper-1 一同终止。Local 类型的提供方仅在服务器地址为 api.openai.com 时受影响。",
           "data": {
             "model_name": "模型",
             "language": "语言（可选）",
@@ -149,7 +149,10 @@
             "extra_body": "额外请求体（JSON，可选）"
           },
           "data_description": {
+            "language": "所说语言的两字母代码，例如 zh 或 en。OpenAI 不接受地区代码，因此 en-US 会以 en 发送。留空则由模型自动识别。",
             "prompt": "随音频一起发送的词汇提示，例如模型容易写错的名称。是否生效取决于服务器。OpenAI 会使用它。部分 OpenAI 兼容服务器会接受但忽略它（OpenRouter 即如此），而面向 OpenAI 兼容服务器提供的 JSON 请求格式不会发送它。被忽略时不会显示任何错误。",
+            "translate": "在 OpenAI 上只有 whisper-1 能翻译，且仅到 2027-02-26；其他 OpenAI 模型会改为按所说语言转写。本地 whisper 服务器可用任意 whisper 模型翻译。",
+            "response_format": "绝大多数情况下选 text 即可。在 OpenAI 上只有 whisper-1 支持 verbose_json、srt 和 vtt；其他 OpenAI 模型会改为使用 text。",
             "request_format": "音频的发送方式。分段上传是 OpenAI 自己的格式，到处都能用。带 base64 音频的 JSON 是 OpenRouter 原生的转写格式——只有你的服务器文档说明支持时才选它。它没有翻译接口，也会忽略上面的提示词字段。",
             "extra_body": "一个合并进请求体的 JSON 对象，用于 HGA 没有提供的字段。在 OpenRouter 上，关键词偏置等提供商选项就写在这里，而且需要使用 JSON 请求格式。完整示例见文档的 STT 部分。不确定就留空。"
           }
@@ -198,7 +201,7 @@
         },
         "model": {
           "title": "模型、声音和高级选项",
-          "description": "选择模型和声音，以及可选的高级设置。",
+          "description": "选择模型和声音，以及可选的高级设置。\n\n仅适用于 OpenAI 提供方：OpenAI 将于 2027-01-06 停用其语音模型 gpt-4o-mini-tts、tts-1 和 tts-1-hd。自该日起，仍保存其中某个模型的提供方将改用 gpt-realtime-2.1-mini 发声。Local 类型的提供方不受影响。",
           "data": {
             "model_name": "模型",
             "voice": "声音类型",
@@ -206,9 +209,9 @@
             "instructions": "声音要求（可选）"
           },
           "data_description": {
-            "voice": "OpenAI：alloy、ash、ballad、cedar、coral、echo、fable、marin、nova、onyx、sage、shimmer 或 verse。本地：服务器模型提供的声音 ID，例如 Kokoro 的 af_heart。",
-            "speed": "播放速度倍数，0.25 到 4.0。1.0 为正常速度。",
-            "instructions": "声音听起来应该是什么样，例如语气或节奏。仅 OpenAI 的 gpt-4o-mini-tts 模型使用，其他模型会忽略。"
+            "voice": "OpenAI gpt-realtime-2.1-mini：alloy、ash、ballad、cedar、coral、echo、marin、sage、shimmer 或 verse（marin 和 cedar 效果最好；fable、nova 和 onyx 将以 marin 朗读）。较早的 OpenAI 模型另有 fable、nova 和 onyx。本地：服务器模型提供的声音 ID，例如 Kokoro 的 af_heart。",
+            "speed": "播放速度倍数，0.25 到 4.0。1.0 为正常速度。gpt-realtime-2.1-mini 最快为 1.5。",
+            "instructions": "声音听起来应该是什么样，例如语气或节奏。仅 OpenAI 的 gpt-realtime-2.1-mini 和 gpt-4o-mini-tts 模型使用，其他模型会忽略。"
           }
         }
       },
@@ -255,6 +258,9 @@
             "sentinel_persistent_record": "同时在 Home Assistant 通知中保留每条推送提醒的完整文本",
             "critical_action_pin": "提高等级用的 PIN（可选，4 到 10 位数字）",
             "notify_service": "通知服务（可选）"
+          },
+          "data_description": {
+            "critical_action_pin": "“Set sentinel autonomy level”动作提高等级时需要输入。在高级设置中修改权限等级不需要。"
           }
         },
         "settings": {
@@ -282,6 +288,8 @@
             "sentinel_baseline_sustained_minutes": "周期性负载门槛：超过阈值多少分钟后才提醒（0 = 禁用）",
             "sentinel_appliance_power_threshold_w": "电器功率规则：功率阈值（W）",
             "sentinel_appliance_duration_min": "电器功率规则：持续多久后提醒（分钟）",
+            "sentinel_away_plugs": "所有人离家时要留意的插座",
+            "sentinel_away_plug_delay_min": "插座规则：所有人离家多少分钟后提醒",
             "sentinel_network_enabled": "启用网络和 Home Assistant 安全审计",
             "sentinel_network_offline_device_min": "安全设备离线阈值（分钟）",
             "sentinel_network_unknown_device_grace_min": "新网络设备宽限期（分钟）",
@@ -293,6 +301,9 @@
             "sentinel_require_pin_for_level_increase": "提高权限等级时需要 PIN",
             "sentinel_autonomy_level": "权限等级",
             "sentinel_runtime_override_ttl_minutes": "权限等级临时覆盖时长（分钟）",
+            "sentinel_auto_exec_canary_mode": "自动操作试运行",
+            "sentinel_auto_execute_allowed_services": "允许的自动操作",
+            "sentinel_auto_execute_max_actions_per_hour": "每小时最多自动操作次数",
             "sentinel_daily_digest_enabled": "启用每日摘要通知",
             "sentinel_daily_digest_time": "每日摘要时间（HH:MM:SS）",
             "sentinel_persistent_record": "同时在 Home Assistant 通知中保留每条推送提醒的完整文本",
@@ -309,7 +320,7 @@
           "data_description": {
             "sentinel_outdoor_temperature_entity": "可选。用于在供暖或制冷解释功率警报时显示温度的天气实体或室外温度传感器。留空时使用第一个天气实体。",
             "explain_enabled": "让模型撰写每条提醒的措辞，而不是使用规则自带的固定摘要。这只改变提醒的写法——不影响你是否会收到提醒，那是上面的 LLM 过滤决定的。每条实际发出的提醒会多一次模型调用；它在过滤之后运行，所以被屏蔽的异常不会走到这一步。Home Assistant 与网络安全提醒、以及警报解除相关的提醒始终保持原有的确切措辞，不受影响。在下面设置异常说明的语言，即可让这些措辞用其他语言撰写。默认关闭。",
-            "sentinel_response_language": "通知中由 LLM 撰写的异常说明所用的语言，例如 'Chinese'。留空则为英文。新自动提议候选的标题/摘要，以及过滤的 decision/reason_code/summary 不受影响——这些由代码解析，始终保持英文。",
+            "sentinel_response_language": "通知中由 LLM 撰写的异常说明所用的语言，例如 'Chinese'。留空则为英文。规则提议和分诊决定不受影响：它们由 Sentinel 的代码读取，因此始终保持英文。",
             "sentinel_rule_entity_exclusions_all": "选择 Sentinel 在任何地方都应忽略的实体——例如触控面板上只是镜像另一个实体状态的模板锁。被排除的实体会从所有规则的异常中去掉，也不再唤醒 Sentinel，因此涉及它们的真实异常只会在下一次轮询时（默认 5 分钟）被发现。不要排除你仍希望即时收到提醒的摄像头、锁或报警面板。",
             "sentinel_rule_entity_exclusions": "用于只从某一条规则（而不是全部规则）中排除实体，以及上面的选择器无法填写的通配模式，例如 camera.map_*。需要一个 JSON 对象，键是异常类型，值是实体 ID 列表；\"*\" 键表示所有规则。示例见 Sentinel 文档。大多数人用不到这个——请改用上面的选择器。",
             "sentinel_triage_enabled": "每个异常额外调用一次 LLM，可能会屏蔽价值不高的提醒。需要已配置的聊天模型，且 Sentinel 权限等级为 1 或更高——等级为 0 时此开关不起作用。模型只能屏蔽或放行异常——绝不会修改、创建或据此执行操作，任何错误或超时都会直接放行。默认关闭。",
@@ -322,8 +333,14 @@
             "sentinel_network_audit_share_details": "开启时，聊天助手的安全审计会把异常的详情（设备名称、端口、令牌名称）提供给聊天模型，以便它解释。关闭时，模型只拿到数量、严重级别和固定标题，完整报告会在管理员请求时发送为 Home Assistant 持久通知（语音设备或非管理员账户只会收到摘要）。无论开关与否，网络地址都会被隐去。默认开启。",
             "sentinel_ha_token_stale_days": "长期访问令牌超过多少天会被报告。Home Assistant 不会记录长期令牌的使用时间，所以只能依据令牌年龄，提醒会建议轮换旧令牌。默认 90。",
             "sentinel_auth_ip_retention_days": "使用过访问令牌的地址在安全审计清单中保留多久。地址以单向哈希存储，绝不以明文保存，每个令牌最多保留 20 个。默认 90 天。",
-            "sentinel_autonomy_level": "没有临时覆盖时 Sentinel 运行的等级，重启和基础设置后都会保留。0 为被动：停止异常提醒和每日摘要，但异常仍会被记录。在此期间出现的变化（新设备、新管理员或令牌、公网 IP 或端口映射变化）会在你提高等级后提醒，仍然成立的状况会在冷却结束后再次提醒。基线和一次性的设置提示仍会出现。1 为通知。等级 2 和 3 预留给自动操作，目前尚不可用；现阶段它们的通知行为与等级 1 完全相同。Sentinel 健康传感器的 autonomy_level 属性显示当前生效的等级。用 sentinel_set_autonomy_level 服务设置的等级会在覆盖时长到期、重启或修改此设置后结束。",
-            "sentinel_runtime_override_ttl_minutes": "用 sentinel_set_autonomy_level 服务设置的等级持续多久后，Sentinel 恢复到配置的权限等级。重启也会使其结束。"
+            "sentinel_autonomy_level": "没有临时覆盖时 Sentinel 运行的等级，重启和基础设置后都会保留。0 为被动：停止异常提醒和每日摘要，但异常仍会被记录。在此期间出现的变化（新设备、新管理员或令牌、公网 IP 或端口映射变化）会在你提高等级后提醒，仍然成立的状况会在冷却结束后再次提醒。基线和一次性的设置提示仍会出现。1 为通知。等级 2 和 3 用于自动操作。Sentinel 目前还不会自行操作：这两个等级像等级 1 一样发送通知，开启下方的试运行后，提醒还会说明 Sentinel 本会执行的操作。“Sentinel Health”传感器的“Autonomy level”属性显示当前生效的等级。用“Set sentinel autonomy level”动作设置的等级会在覆盖时长到期、重启或修改此设置后结束。修改此设置不需要提高等级用的 PIN：PIN 只保护该动作。",
+            "sentinel_runtime_override_ttl_minutes": "用“Set sentinel autonomy level”动作设置的等级持续多久后，Sentinel 恢复到配置的权限等级。重启也会使其结束。",
+            "sentinel_auto_exec_canary_mode": "在权限等级 2 或 3 时，提醒中会多出一行，说明 Sentinel 本会自行执行的操作。不会实际执行任何操作：Sentinel 目前还不会自行操作。只报告下方允许的操作，且绝不报告针对关键操作 PIN 规则所涵盖对象的操作。带有这一行的提醒会跳过 LLM 分诊。每次外出期间，每个插座只报告一次，就像它只会被关闭一次一样。用“Set sentinel autonomy level”动作设置等级 0 或 1 会停止试运行，直到再次用该动作设置等级 2 或 3（开启了提升等级 PIN 时需要 PIN），或修改上方的权限等级。默认关闭。",
+            "sentinel_auto_execute_allowed_services": "Sentinel 可以自行执行的操作。目前只有一项：所有人离家后，关闭上方列表中的插座。未选中的操作仍由你决定，试运行也不会报告它。默认为空。",
+            "sentinel_auto_execute_max_actions_per_hour": "任意一小时内自动操作的最多次数。超过后，操作交由你决定，提醒按普通提醒处理。试运行会把本会执行的操作计入。",
+            "sentinel_away_plugs": "可选。不应在无人的家中保持开启的智能插座（switch 实体），例如烘干机或熨斗。所有人离家达到下方时间后，列表中仍开着的插座会触发提醒。列表之外的设备不会被报告。至少需要一个人员实体；状态未知或不可用的人员不算离家。留空则关闭此规则。",
+            "sentinel_require_pin_for_level_increase": "开启后，“Set sentinel autonomy level”动作要把等级提高到当前生效等级和配置的权限等级之上时，需要输入 PIN。在此表单中修改权限等级不需要 PIN。保存 PIN 会开启此项；要关闭，请取消勾选并将 PIN 框留空。",
+            "critical_action_pin": "“Set sentinel autonomy level”动作提高等级时需要输入。在此表单中修改权限等级不需要。留空则保留已保存的 PIN，前提是“提高权限等级时需要 PIN”保持勾选。"
           }
         }
       }
@@ -456,8 +473,13 @@
       "options": {
         "0": "0 – 被动（不发送异常提醒）",
         "1": "1 – 通知（默认）",
-        "2": "2 – 通知（自动操作：未来提供）",
-        "3": "3 – 通知（自动操作：未来提供）"
+        "2": "2 – 通知（自动操作：仅试运行）",
+        "3": "3 – 通知（自动操作：仅试运行）"
+      }
+    },
+    "sentinel_auto_execute_allowed_services": {
+      "options": {
+        "switch_turn_off": "所有人离家后，关闭列表中仍开着的插座"
       }
     }
   },
@@ -495,6 +517,7 @@
           "video_analyzer_mode": "视频分析模式",
           "video_analyzer_uniqueness_enabled": "启用感知哈希帧过滤（dHash）",
           "video_analyzer_event_recording_enabled": "分析 Ring 事件录像（ring-mqtt，Ring Protect）",
+          "video_analyzer_recording_max_frames": "事件录像分析帧数",
           "video_analyzer_motion_camera_map": "运动传感器 → 摄像头的手动映射（可选）",
           "notify_service": "视频分析通知服务（可选）",
           "video_analyzer_notification_cooldown_s": "摄像头通知冷却时间（秒）",
@@ -513,6 +536,7 @@
           "voice_tool_acknowledgement": "语音应答（仅语音）",
           "voice_tool_acknowledgement_timing": "何时说出应答",
           "speaker_sensors": "说话人识别传感器",
+          "voxprint_wait": "短暂等待 Voxprint",
           "memory_max_per_person": "每人记忆上限",
           "tool_retrieval_limit": "工具检索数量上限",
           "tool_relevance_threshold": "工具相关度阈值",
@@ -531,13 +555,15 @@
           "voice_tool_acknowledgement": "助手处理请求时由语音设备说出的话，这样较慢的问题不会以沉默回应（例如“请稍等。”）。只在语音对话中使用，每次回复最多说一次；下一个选项决定何时说。需要 HGA 的文本转语音引擎或其他流式引擎。请用你的助手所用的语言填写。留空则关闭。",
           "voice_tool_acknowledgement_timing": "“助手一开始处理就说”能覆盖整个等待过程，包括本地模型说出第一个字之前的时间，但在不需要工具的回复之前也会说（所以最好用“请稍等。”这类中性的措辞）。“第一次调用工具之前说”只在使用工具的对话中、模型开始处理之后才说。",
           "speaker_sensors": "来自任意集成、报告语音卫星所识别说话人的传感器（例如 Pulsar 的“Speaker”传感器）。每个传感器必须属于卫星设备，且只对来自该设备的请求生效。代理会得知谁在说话，仅用于个性化回答，每个声音都有自己的历史记录；名字与某个人员匹配的声音还会使用该人员的记忆。留空即关闭。",
+          "voxprint_wait": "当所选的 Voxprint 说话人传感器仍在聆听时，最多等待 200 毫秒。",
           "memory_max_per_person": "每个人可保留的长期记忆数量。0 表示不限制。达到上限时助手会告知记忆已满，不再保存新内容；更新现有记忆仍然有效。可使用 HGA memory 卡片管理记忆。",
           "tool_retrieval_limit": "根据与用户问题的语义相似度检索的最大工具数量。",
           "tool_relevance_threshold": "工具被检索到所需的最低语义相似度分数（0.0 到 1.0）。",
           "tool_exclusions": "勾选的工具永远不会提供给模型，也永远不会被执行，即使模型按名称请求也不行。留空则公开所选 API 的所有工具。服务器之后新增的工具默认可用。",
           "tool_inclusions": "勾选的工具始终提供给模型：它们会在基于向量的工具检索之后追加，不受检索数量上限限制。适合网页搜索这类相似度搜索未必会选中的通用工具。是否使用仍由模型决定。同一个工具不能既被排除又被始终包含。",
           "video_analyzer_uniqueness_enabled": "在 VLM 分析之前跳过视觉上几乎相同的帧。警告：开启后会失去帧与帧之间的运动上下文，而摘要模型要靠它来描述移动。只有在静态场景产生过多重复、并且你接受可能失去运动连贯性时才开启。",
-          "video_analyzer_event_recording_enabled": "当 ring-mqtt 的 event_select 实体发布带有新 eventId 的已签名 recordingUrl 时，下载该事件的 MP4，用 ffmpeg 抽取最多 8 帧并分析这些帧，而不是分析保留的定时快照——在电池供电的摄像头上，定时快照可能比事件早多达 10 分钟。需要 Ring Protect 订阅（没有 recordingUrl 的摄像头继续使用快照），以及官方 Home Assistant 镜像自带的 ffmpeg 程序。",
+          "video_analyzer_event_recording_enabled": "当 ring-mqtt 的 event_select 实体发布带有新 eventId 的已签名 recordingUrl 时，下载该事件的 MP4，用 ffmpeg 抽取最多下方设置的帧数（默认 8 帧）并分析这些帧，而不是分析保留的定时快照——在电池供电的摄像头上，定时快照可能比事件早多达 10 分钟。需要 Ring Protect 订阅（没有 recordingUrl 的摄像头继续使用快照），以及官方 Home Assistant 镜像自带的 ffmpeg 程序。",
+          "video_analyzer_recording_max_frames": "每段 Ring 事件录像分析多少帧，1 到 8（默认 8）。每帧调用一次摄像头模型，因此帧数越少，GPU 释放得越早（例如让同一服务器上的语音请求更快），代价是看到的事件内容更少。帧在整段录像中均匀分布，包含第一帧和最后一帧；只分析一帧时取中间那一帧。它不改变通知数量：每段录像最多发送一条通知；如需减少通知，请使用通知冷却时间。",
           "video_analyzer_motion_camera_map": "每行一条映射：binary_sensor.X_motion: camera.Y——当自动匹配选错摄像头时使用。留空则依靠基于设备和名称的自动匹配。",
           "critical_action_safe_scripts": "无论这些脚本的步骤做什么，代理都会在没有 PIN 的情况下运行它们。只选择你信任的脚本，例如把命令交给此代理稍后运行的脚本：该命令运行时会再次检查 PIN。点名该脚本的关键操作规则，或其运行触发的执行关键操作的自动化，仍会要求 PIN。"
         }
@@ -554,6 +580,14 @@
     }
   },
   "issues": {
+    "feature_held_local": {
+      "title": "某项功能已停止，而不是转到云端模型提供方",
+      "description": "以下功能原本运行在一个已被删除的本地模型提供方（Model Provider）上，而剩下能够运行它们的提供方只有云端提供方：{features}。\n\nHome Generative Agent 不会自行把功能从本地提供方转到云端提供方，因为那样会把对话文本、摄像头图像或家庭状态发送到您未为该功能选择的服务。在您为其选择提供方之前，列出的每项功能都不运行任何模型：停止的 Conversation 无法回答，Camera Image Analysis 不分析图像，Conversation Summary 和 Embeddings 停止总结和保存记忆，停止的 Sentinel Model 会关闭 Sentinel 的分诊、规则发现和解释。Sentinel 的规则及其通知仍然正常工作。\n\n修复方法：打开 **设置 → 设备与服务 → Home Generative Agent**，打开列出的每项功能并选择其 Model Provider，或添加一个本地 Model Provider。列出的每项功能都有提供方后，此问题即会清除。"
+    },
+    "model_provider_not_configured": {
+      "title": "Home Generative Agent 没有模型提供方",
+      "description": "此条目没有模型提供方（Model Provider），因此没有任何对话、视觉或嵌入模型在运行：对话代理无法回答，摄像头图像不会被分析，Sentinel 的分诊和规则发现均已关闭。Sentinel 的规则及其通知仍然正常工作，单独设置的语音转文字和文字转语音提供方也不受影响。原因可能是尚未添加任何模型提供方，或最后一个已被删除。早期版本此时会在不提示的情况下使用默认地址（`http://localhost:11434`）上的 Ollama 服务器；现在只有设置为模型提供方的服务器才会运行这些功能。\n\n修复方法：打开 **设置 → 设备与服务 → Home Generative Agent**，添加一个 **Model Provider**。失去提供方的功能随后会在新的提供方上运行，但原本运行在本地提供方上的功能不会被转到云端提供方：另一条通知会列出这些功能，需要您自行为其选择提供方。如需选择提供方和模型，请打开相应功能（例如 **Conversation**）。条目加载时带有模型提供方后，此问题即会清除。"
+    },
     "database_not_configured": {
       "title": "Home Generative Agent 正在没有数据库的情况下运行",
       "description": "此条目没有数据库子条目，因此只使用内存存储运行。每次重新加载或重启都会丢失对话历史，长期记忆（对话摘要、摄像头活动回顾、布防确认）和人脸识别（人员图库）不可用，Sentinel 基线异常检测也处于关闭状态。Sentinel 规则、通知和审计记录仍正常工作。\n\n数据库子条目由集成页面上的 **+ 设置** 创建：**基础**会用推荐的默认值创建它（前提是能连接上），**高级**最后有一个**数据库设置**步骤，会在保存前测试连接。出现这种状态，可能是添加集成后没有运行 **+ 设置**，可能是**基础**设置无法连接到默认数据库，也可能是在高级向导的最后一步关闭了它（功能在那之前已经保存，所以条目仍能加载）。\n\n解决方法：打开**设置 → 设备与服务 → Home Generative Agent**，点击 **+ 设置**，选择**高级**，逐步完成各项功能，并填完**数据库设置**表单。如果使用自带的 PostgreSQL with pgvector 应用，默认值（`localhost`、端口 `5432`、数据库 `ha_db`、用户 `ha_user`）就是正确的。条目带着数据库子条目加载后，此问题会立即消失。"
@@ -623,6 +657,82 @@
     "llm_api_admin_only_selection": {
       "title": "智能体所选的 LLM API 仅对管理员用户加载",
       "description": "**控制 Home Assistant** 中只选择了 {apis}，而 Home Assistant 仅在管理员用户发起的对话中加载这些 API。语音卫星、自动化或非管理员用户会收到 \"No LLM APIs could be loaded\"。\n\n要修复此问题，请打开 **设置 → 设备与服务 → Home Generative Agent → 配置**，在 **控制 Home Assistant** 中同时选择 **Assist** 或其他 API。条目以每次对话都能加载的选择重新加载后，此问题会自动清除。"
+    },
+    "retired_openai_model": {
+      "title": "某个功能使用的 OpenAI 模型即将被 OpenAI 停用",
+      "description": "从所示日期起，OpenAI 会拒绝对这些模型的所有请求，相应功能将无法工作：\n\n{features}\n\n每一行依次列出功能、当前使用的模型、应改选的模型以及 OpenAI 的停用日期。设置时已把当时的默认模型保存到每个功能中，因此更新 Home Generative Agent 不会改变它。\n\n要修复此问题，请打开 **设置 → 设备与服务 → Home Generative Agent**，逐个打开所列功能（例如 **Conversation**），并选择箭头后面的模型。条目重新加载且不再有功能使用这些模型后，此问题会自动清除。"
+    },
+    "retired_openai_model_shut_down": {
+      "title": "某个功能使用的 OpenAI 模型已停用：其请求正在失败",
+      "description": "OpenAI 已停用这些模型，并拒绝对它们的所有请求，因此以下功能无法工作：\n\n{features}\n\n每一行依次列出功能、使用的模型、应改选的模型以及 OpenAI 停用它的日期。\n\n要修复此问题，请打开 **设置 → 设备与服务 → Home Generative Agent**，逐个打开所列功能（例如 **Conversation**），并选择箭头后面的模型。条目重新加载且不再有功能使用这些模型后，此问题会自动清除。"
+    },
+    "retired_openai_compatible_model": {
+      "title": "某个使用 OpenAI 兼容提供方的功能正在使用 OpenAI 即将停用的模型",
+      "description": "以下功能（或它们的后备提供方）通过类型为 **OpenAI Compatible** 的提供方直接调用 OpenAI 自己的 API，所用模型将在所示日期起停止服务：\n\n{features}\n\n每一行依次列出功能及其提供方（在括号中；若该提供方是功能的后备提供方，则在 ↪ 之后）、当前使用的模型、应改选的模型以及 OpenAI 的停用日期。OpenAI Compatible 类型的提供方始终使用 Chat Completions，而 GPT-6 模型要进行带推理的工具调用需要 OpenAI 的 Responses API，只有 **OpenAI** 类型的提供方才会使用它。因此仅在同一提供方上改选新模型是不够的。\n\n修复方法：打开 **设置 → 设备与服务 → Home Generative Agent**，如果还没有，请用你的 API 密钥添加一个类型为 **OpenAI** 的模型提供方。然后逐个打开所列功能（例如 **Conversation**），用该提供方替换括号中的提供方，并选择箭头后面的模型。对于带 ↪ 的行，请设置该功能的后备提供方，使 ↪ 之后的提供方不在其中，或删除该提供方。已关闭的功能仍会在设置为其选择的提供方上运行其模型，而未选择提供方的功能会回退到任何具备能力的提供方：请重新添加该功能，或为其选择提供方和后备提供方，或删除所列提供方。条目重新加载且不再有功能使用这些模型后，此问题会自动清除。"
+    },
+    "retired_openai_compatible_model_shut_down": {
+      "title": "某个使用 OpenAI 兼容提供方的功能所用的 OpenAI 模型已停用：其请求正在失败",
+      "description": "OpenAI 已停用这些模型，并会拒绝对它们的所有请求，因此以下功能（或它们的后备提供方）无法工作。它们通过类型为 **OpenAI Compatible** 的提供方直接调用 OpenAI 自己的 API：\n\n{features}\n\n每一行依次列出功能及其提供方（在括号中；若该提供方是功能的后备提供方，则在 ↪ 之后）、当前使用的模型、应改选的模型以及 OpenAI 停用它的日期。OpenAI Compatible 类型的提供方始终使用 Chat Completions，而 GPT-6 模型要进行带推理的工具调用需要 OpenAI 的 Responses API，只有 **OpenAI** 类型的提供方才会使用它。因此仅在同一提供方上改选新模型是不够的。\n\n修复方法：打开 **设置 → 设备与服务 → Home Generative Agent**，如果还没有，请用你的 API 密钥添加一个类型为 **OpenAI** 的模型提供方。然后逐个打开所列功能（例如 **Conversation**），用该提供方替换括号中的提供方，并选择箭头后面的模型。对于带 ↪ 的行，请设置该功能的后备提供方，使 ↪ 之后的提供方不在其中，或删除该提供方。已关闭的功能仍会在设置为其选择的提供方上运行其模型，而未选择提供方的功能会回退到任何具备能力的提供方：请重新添加该功能，或为其选择提供方和后备提供方，或删除所列提供方。条目重新加载且不再有功能使用这些模型后，此问题会自动清除。"
+    },
+    "retired_openai_model_proxy": {
+      "title": "某个功能可能使用了 OpenAI 即将停用的模型",
+      "description": "以下功能运行在 OpenAI 兼容服务器上，所用模型名称属于 OpenAI 将在所示日期停用（或已停用）的模型：\n\n{features}\n\n如果该服务器会把请求转发给 OpenAI（例如 LiteLLM 或 OpenRouter），那么从该日期起，它对这些模型的请求都会失败。Home Generative Agent 无法从这里判断。如果服务器用这个名称提供的是它自己的模型，则不受影响；Azure OpenAI 也有自己的停用日期。\n\n每一行依次列出功能、当前使用的模型、应改选的 OpenAI 模型以及 OpenAI 的停用日期。如果服务器会转发给 OpenAI，请打开 **设置 → 设备与服务 → Home Generative Agent**，逐个打开所列功能（例如 **Conversation**），并选择箭头后面的模型（使用你的服务器为它起的名称）。OpenAI Compatible 类型的提供方始终使用 Chat Completions，而 GPT-6 模型进行带推理的工具调用需要 OpenAI 的 Responses API，因此 **Conversation** 可能需要使用 **OpenAI** 类型的提供方。如果服务器不会转发给 OpenAI，请选择 **忽略**。当兼容服务器上不再有功能使用这些模型名称时，此问题会自动清除。"
+    },
+    "retired_openai_tts_model": {
+      "title": "某个文字转语音提供方使用了 OpenAI 即将停用的语音模型",
+      "description": "从所示日期起，OpenAI 将拒绝对这些语音模型的所有请求：\n\n{features}\n\n每一行列出 TTS 提供方、其保存的模型、替代模型以及 OpenAI 的停用日期。从该日期起，Home Generative Agent 会改用替代模型朗读，因此语音仍可正常工作。替代模型的计费方式不同，且没有 Fable、Nova 和 Onyx 音色：使用这些音色的提供方将改用 Marin 朗读。\n\n如需现在切换或自行选择音色，请打开 **设置 → 设备与服务 → Home Generative Agent**，打开列出的每个 TTS 提供方，并选择箭头后所示的模型。当不再有调用 OpenAI 的 TTS 提供方保存这些模型时，此问题会自动清除。"
+    },
+    "retired_openai_stt_model": {
+      "title": "某个语音转文字提供方使用了 OpenAI 即将停用的模型",
+      "description": "从所示日期起，OpenAI 将拒绝对这些转写模型的所有请求：\n\n{features}\n\n每一行列出 STT 提供方、其保存的模型、替代模型以及 OpenAI 的停用日期。从该日期的前一天起，Home Generative Agent 会改用替代模型转写，因此语音输入仍可正常工作。替代模型的计费方式不同，且不能翻译：如果使用 whisper-1 的提供方开启了**翻译为英文**，其语音届时将按所说语言转写。使用 whisper 模型的 Local 提供方仍可翻译。\n\n如需现在切换，请打开 **设置 → 设备与服务 → Home Generative Agent**，打开列出的每个 STT 提供方，并选择箭头后所示的模型。如果之前开启了**翻译为英文**，请将其关闭，并将**语言**设为所说的语言或留空。当不再有调用 OpenAI 的 STT 提供方保存这些模型时，此问题会自动清除。"
+    },
+    "sentinel_discovery_failing_timeout": {
+      "title": "Sentinel 的新自动提议持续超时",
+      "description": "Sentinel 新自动提议所用的模型（**{model}**）最近多次未能在 60 秒内回答。在此期间不会提议新规则。Sentinel 的规则会继续运行，但提醒的过滤和说明使用同一个模型，因此也可能受到影响。\n\n请先检查其服务器是否已开启且可访问。如果是，常见原因是服务器过于繁忙或显存不足：同一服务器上的所有模型共用显存，因此较大的对话模型可能会把 Sentinel 的模型挤出，使其每次请求都要重新加载。请为 **Conversation** 或 **Sentinel Model** 功能选择更小的模型，或将其中之一移到另一台服务器。\n\n下一次运行成功完成后，此问题会自动清除。要立即尝试，请运行 **home_generative_agent.trigger_sentinel_discovery** 操作。Sentinel Health 传感器的 `discovery_last_success` 属性显示上次成功完成的时间。如果你不使用规则提议，可以在 Sentinel 的高级设置中关闭新自动提议。"
+    },
+    "sentinel_discovery_failing_llm_error": {
+      "title": "Sentinel 新自动提议的模型请求持续失败",
+      "description": "Sentinel 新自动提议向其模型（**{model}**）发出的请求最近多次失败。在此期间不会提议新规则。Sentinel 的规则会继续运行，但提醒的过滤和说明使用同一个模型，因此也可能受到影响。\n\n请在 Home Assistant 日志中查找 \"Discovery LLM call failed\"，查看提供商返回的错误，然后检查提供商是否可访问、API 密钥是否有效，以及模型是否已安装或仍在提供。\n\n下一次运行成功完成后，此问题会自动清除。要立即尝试，请运行 **home_generative_agent.trigger_sentinel_discovery** 操作。Sentinel Health 传感器的 `discovery_last_success` 属性显示上次成功完成的时间。如果你不使用规则提议，可以在 Sentinel 的高级设置中关闭新自动提议。"
+    },
+    "sentinel_discovery_failing_invalid_output": {
+      "title": "Sentinel 的新自动提议无法使用模型的回答",
+      "description": "Sentinel 新自动提议所用的模型（**{model}**）最近多次返回空回答，或返回的不是所要求的 JSON。在此期间不会提议新规则。Sentinel 的规则会继续运行，但提醒的过滤和说明使用同一个模型，因此也可能受到影响。\n\n小模型经常出现这种情况。请为 **Sentinel Model** 功能选择其他模型（如果没有 Sentinel Model 功能，则为 **Conversation** 选择）。调试日志会显示每个无法使用的回答的开头。\n\n下一次运行成功完成后，此问题会自动清除。要立即尝试，请运行 **home_generative_agent.trigger_sentinel_discovery** 操作。Sentinel Health 传感器的 `discovery_last_success` 属性显示上次成功完成的时间。如果你不使用规则提议，可以在 Sentinel 的高级设置中关闭新自动提议。"
+    },
+    "sentinel_discovery_failing_deferred": {
+      "title": "Sentinel 的新自动提议一直轮不到使用模型",
+      "description": "对话和摄像头分析在本地模型上优先，最近多次没有给 Sentinel 的新自动提议留出时间（模型：**{model}**）。在此期间不会提议新规则。Sentinel 的规则会继续运行，但提醒的过滤和说明使用同一个模型，因此也可能受到影响。\n\n请减少分析的摄像头图像，或为 **Sentinel Model** 功能配置单独的服务器。\n\n下一次运行成功完成后，此问题会自动清除。要立即尝试，请运行 **home_generative_agent.trigger_sentinel_discovery** 操作。Sentinel Health 传感器的 `discovery_last_success` 属性显示上次成功完成的时间。如果你不使用规则提议，可以在 Sentinel 的高级设置中关闭新自动提议。"
+    },
+    "sentinel_discovery_failing_no_model": {
+      "title": "Sentinel 的新自动提议没有可用的模型",
+      "description": "Sentinel 的新自动提议最近多次没有可用的模型：未为其设置提供商，或提供商在 Home Generative Agent 加载时没有响应或拒绝了 API 密钥。在此期间不会提议新规则。Sentinel 的规则会继续运行，但提醒的过滤和说明使用同一个模型，因此也可能受到影响。\n\n请打开 **设置 → 设备与服务 → Home Generative Agent**，检查 **Sentinel Model** 功能的提供商（如果没有 Sentinel Model 功能，则检查 **Conversation** 的提供商）。没有响应的提供商会自动重试。更正错误的 API 密钥后，集成会使用新密钥重新加载。\n\n下一次运行成功完成后，此问题会自动清除。要立即尝试，请运行 **home_generative_agent.trigger_sentinel_discovery** 操作。Sentinel Health 传感器的 `discovery_last_success` 属性显示上次成功完成的时间。如果你不使用规则提议，可以在 Sentinel 的高级设置中关闭新自动提议。"
+    },
+    "sentinel_discovery_failing_error": {
+      "title": "Sentinel 的新自动提议持续失败",
+      "description": "Sentinel 的新自动提议最近多次因意外错误而中止，发生在请求模型之前或之后。在此期间不会提议新规则。Sentinel 的规则会继续运行。\n\n请在 Home Assistant 日志中查找 \"Discovery cycle failed unexpectedly\" 或 \"Failed to build snapshot for discovery\"，并附上日志行在项目的 GitHub 页面上报告。\n\n下一次运行成功完成后，此问题会自动清除。要立即尝试，请运行 **home_generative_agent.trigger_sentinel_discovery** 操作。Sentinel Health 传感器的 `discovery_last_success` 属性显示上次成功完成的时间。如果你不使用规则提议，可以在 Sentinel 的高级设置中关闭新自动提议。"
+    },
+    "sentinel_triage_failing_timeout": {
+      "title": "Sentinel 的提醒过滤持续超时",
+      "description": "Sentinel 用于过滤提醒的模型（**{model}**）最近多次未能在过滤超时内回答。在此期间，每条提醒都会不经过滤直接发送：不会丢失任何提醒，但你可能会收到本会被过滤掉的提醒。规则提议和提醒说明使用同一个模型，因此也可能受到影响。\n\n请先检查其服务器是否已开启且可访问。如果是，服务器可能过于繁忙或显存不足：同一服务器上的所有模型共用显存，因此较大的对话模型可能会把 Sentinel 的模型挤出，使其每次请求都要重新加载。请为 **Conversation** 或 **Sentinel Model** 功能选择更小的模型，或将其中之一移到另一台服务器。较慢的模型或云端模型也可能需要在 Sentinel 的高级设置中调长 **过滤超时（秒）**。\n\n在下一次 Sentinel 运行中过滤对某条提醒作出判断后，此问题会自动清除。Sentinel Health 传感器的 `triage_last_success` 属性显示上次作出判断的时间。如果你不需要过滤提醒，可以在 Sentinel 的高级设置中关闭 **启用 LLM 对异常的过滤**。"
+    },
+    "sentinel_triage_failing_llm_error": {
+      "title": "Sentinel 提醒过滤的模型请求持续失败",
+      "description": "Sentinel 的提醒过滤（triage）向其模型（**{model}**）发出的请求最近多次失败。在此期间，每条提醒都会不经过滤直接发送：不会丢失任何提醒，但你可能会收到本会被过滤掉的提醒。规则提议和提醒说明使用同一个模型，因此也可能受到影响。\n\n请在 Home Assistant 日志中查找 \"Triage LLM call failed\"，查看提供方的错误。然后检查提供方是否可访问、API 密钥是否有效，以及模型是否已安装或仍在提供。\n\n在下一次 Sentinel 运行中过滤对某条提醒作出判断后，此问题会自动清除。Sentinel Health 传感器的 `triage_last_success` 属性显示上次作出判断的时间。如果你不需要过滤提醒，可以在 Sentinel 的高级设置中关闭 **启用 LLM 对异常的过滤**。"
+    },
+    "sentinel_triage_failing_invalid_output": {
+      "title": "Sentinel 的提醒过滤无法使用其模型的回答",
+      "description": "Sentinel 用于过滤提醒的模型（**{model}**）最近多次返回空回答，或返回的不是所要求的 JSON。在此期间，每条提醒都会不经过滤直接发送：不会丢失任何提醒，但你可能会收到本会被过滤掉的提醒。规则提议和提醒说明使用同一个模型，因此也可能受到影响。\n\n小模型常会这样。请为 **Sentinel Model** 功能选择其他模型（如果没有 Sentinel Model 功能，则为 **Conversation**）。\n\n在下一次 Sentinel 运行中过滤对某条提醒作出判断后，此问题会自动清除。Sentinel Health 传感器的 `triage_last_success` 属性显示上次作出判断的时间。如果你不需要过滤提醒，可以在 Sentinel 的高级设置中关闭 **启用 LLM 对异常的过滤**。"
+    },
+    "sentinel_triage_failing_deferred": {
+      "title": "Sentinel 的提醒过滤一直轮不到使用模型",
+      "description": "对话和摄像头分析在本地模型上优先，最近多次没有给 Sentinel 的提醒过滤留出时间（模型：**{model}**）。在此期间，每条提醒都会不经过滤直接发送：不会丢失任何提醒，但你可能会收到本会被过滤掉的提醒。规则提议和提醒说明使用同一个模型，因此也可能受到影响。\n\n请减少分析的摄像头图像，或为 **Sentinel Model** 功能配置单独的服务器。\n\n在下一次 Sentinel 运行中过滤对某条提醒作出判断后，此问题会自动清除。Sentinel Health 传感器的 `triage_last_success` 属性显示上次作出判断的时间。如果你不需要过滤提醒，可以在 Sentinel 的高级设置中关闭 **启用 LLM 对异常的过滤**。"
+    },
+    "sentinel_triage_failing_no_model": {
+      "title": "Sentinel 的提醒过滤没有可用的模型",
+      "description": "Sentinel 的提醒过滤（triage）最近多次没有模型可用：Home Generative Agent 加载时，其提供方没有响应或拒绝了 API 密钥。在此期间，每条提醒都会不经过滤直接发送：不会丢失任何提醒，但你可能会收到本会被过滤掉的提醒。规则提议和提醒说明使用同一个模型，因此也可能受到影响。\n\n请打开 **设置 → 设备与服务 → Home Generative Agent**，检查 **Sentinel Model** 功能（如果没有 Sentinel Model 功能，则为 **Conversation**）的提供方。没有响应的提供方会自动重试。修改错误的 API 密钥后，集成会使用新密钥重新加载。\n\n在下一次 Sentinel 运行中过滤对某条提醒作出判断后，此问题会自动清除。Sentinel Health 传感器的 `triage_last_success` 属性显示上次作出判断的时间。如果你不需要过滤提醒，可以在 Sentinel 的高级设置中关闭 **启用 LLM 对异常的过滤**。"
+    },
+    "sentinel_rule_cannot_fire": {
+      "title": "已批准的 Sentinel 规则引用了缺失的实体",
+      "description": "以下每条已批准的 Sentinel 规则都已至少一小时缺少某个实体。Home Assistant 中没有所列实体的状态：\n\n{rules}\n\n大多数规则需要其引用的每个实体，在每个实体都重新有状态之前无法触发。针对门窗打开或无人在家时有人移动的规则，如果监视多个传感器，会继续监视其余传感器，但不再监视此处列出的传感器。被重命名、重新配对、禁用或移除的实体没有状态，而规则保留的是批准时的实体 ID。\n\n修复方法：恢复该实体（改回原名，或重新启用）。如果它现在使用另一个实体 ID 或已永久移除，请打开 Sentinel 卡片，停用该规则，并为当前的实体批准一条新规则。当列出的每条规则都重新拥有其全部实体或已被停用后，此通知会在 Sentinel 下一次运行时消失。"
     }
   }
 }

@@ -43,11 +43,12 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import valid_entity_id
 from homeassistant.util import dt as dt_util
 
@@ -74,10 +75,11 @@ from custom_components.home_generative_agent.const import (
     RECOMMENDED_SENTINEL_REQUIRE_PIN_FOR_LEVEL_INCREASE,
     RECOMMENDED_SENTINEL_STALENESS_THRESHOLD_SECONDS,
 )
+from custom_components.home_generative_agent.sentinel.models import occurrence_key
 from custom_components.home_generative_agent.snapshot.schema import entity_last_heard
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping, Sequence
     from datetime import datetime
 
     from homeassistant.core import HomeAssistant
@@ -117,6 +119,8 @@ _FLOOR_RULES: tuple[dict[str, str], ...] = (
 # Domains whose relay (the switch under a switch_as_x wrapper, what a template
 # cover or lock drives) the floor bars with them.
 _RELAY_GUARDED_DOMAINS = frozenset({*_NEVER_AUTO_DOMAINS, "lock"})
+# States that say Home Assistant is not hearing from an entity.
+_NOT_REPORTING = frozenset({STATE_UNAVAILABLE, STATE_UNKNOWN})
 # No sensor reading is fresh for longer than this, whatever the setting says.
 _MAX_STALENESS_SECONDS = 7 * 24 * 3600
 
@@ -182,6 +186,48 @@ class ActionPolicyResult:
     data_quality_details: dict[str, Any]
     execution_id: str | None
     block_reason: str | None
+    # What the repeat guard knows this action by: the same for every
+    # decision on one event of one anomaly, under one policy. The execution
+    # id is unique to this decision, so records and Undo never mix up two
+    # actions on the same anomaly (#1194).
+    idempotency_key: str | None = None
+
+
+@dataclass
+class ExecutionCounts:
+    """What the hourly limit and the idempotency window count, in one mode."""
+
+    # UTC datetimes of recent actions that ran, or would have in a dry run.
+    recent_action_times: list[datetime] = field(default_factory=list)
+    # Idempotency key -> monotonic time it was counted. A key repeats only
+    # within the window after its own count: a rolling window, not a clock
+    # bucket a repeat two minutes later could fall on the far side of (#1194).
+    idempotency_seen: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass
+class ExecutionState:
+    """
+    The counts of live execution and of the dry run, kept apart.
+
+    Held by the caller, not the service, so that it outlives the service:
+    an options save reloads the entry and builds a new service, and a fresh
+    count there would let the hour's actions run again (#789). Apart, so
+    that what a dry run would have run never costs a live action its place
+    once the dry run is turned off.
+    """
+
+    live: ExecutionCounts = field(default_factory=ExecutionCounts)
+    dry_run: ExecutionCounts = field(default_factory=ExecutionCounts)
+
+
+def _never_stopped() -> bool:
+    return False
+
+
+def _new_execution_id(idempotency_key: str) -> str:
+    """Return an id for one decision, unique even for the same key."""
+    return hashlib.sha256(f"{idempotency_key}:{uuid.uuid4().hex}".encode()).hexdigest()
 
 
 class SentinelExecutionService:
@@ -190,45 +236,74 @@ class SentinelExecutionService:
 
     Holds in-memory state for rate limiting and idempotency.  A single
     instance should be created per config entry and reused across engine
-    cycles.
+    cycles; pass *state* to keep the counts across instances.
     """
 
     def __init__(
-        self, options: dict[str, Any], *, hass: HomeAssistant | None = None
+        self,
+        options: dict[str, Any],
+        *,
+        hass: HomeAssistant | None = None,
+        state: ExecutionState | None = None,
     ) -> None:
         """Initialize with the resolved runtime options dict."""
         self._options = options
         # Read to extend the Critical Action rules to device classes, names
         # and groups, as the PIN gate does (#773).
         self._hass = hass
-        # UTC datetimes of recent successful auto-execute approvals (for rate limiting).
-        self._recent_action_times: list[datetime] = []
-        # Idempotency keys seen within the current time window.
-        self._idempotency_seen: set[str] = set()
+        self._states = state if state is not None else ExecutionState()
         # What could not be read of the guarded relays, as last logged.
         self._unread_relays_logged: tuple[str, ...] = ()
-        # Monotonic timestamp of last idempotency window reset.
-        self._idempotency_window_reset_at: float = time.monotonic()
+        self._unreadable_started_logged: set[tuple[str, ...]] = set()
+        # True while automatic actions are stopped (set by the engine): the
+        # gate then leaves every action to the user, at any level.
+        self.is_stopped: Callable[[], bool] = _never_stopped
+
+    @property
+    def _state(self) -> ExecutionCounts:
+        """Return the counts of the mode the options are in."""
+        dry_run = self._options.get(
+            CONF_SENTINEL_AUTO_EXEC_CANARY_MODE,
+            RECOMMENDED_SENTINEL_AUTO_EXEC_CANARY_MODE,
+        )
+        return self._states.dry_run if dry_run else self._states.live
+
+    @property
+    def _recent_action_times(self) -> list[datetime]:
+        return self._state.recent_action_times
+
+    @_recent_action_times.setter
+    def _recent_action_times(self, value: list[datetime]) -> None:
+        self._state.recent_action_times = value
+
+    @property
+    def _idempotency_seen(self) -> dict[str, float]:
+        return self._state.idempotency_seen
 
     # ---------------------------------------------------------------------- #
     # Public API
     # ---------------------------------------------------------------------- #
 
-    def commit_auto_execute(self, execution_id: str, now: datetime) -> None:
+    def commit_auto_execute(self, idempotency_key: str, now: datetime) -> None:
         """
         Record a live auto-execution after its service calls were made.
 
         Called by the engine, never by the gate, so that the hourly limit and
-        the idempotency window count actions that ran, not approvals.
+        the idempotency window count actions that ran, not approvals. In a
+        dry run the engine calls it where the action would have run, so the
+        dry run shows the limits as live execution would meet them; the two
+        modes count apart (see ``ExecutionState``).
         """
         window_start = now - timedelta(hours=1)
         self._recent_action_times = [
             t for t in self._recent_action_times if t > window_start
         ]
-        self._refresh_idempotency_window()
+        self._prune_idempotency_seen()
         self._recent_action_times.append(now)
-        self._idempotency_seen.add(execution_id)
-        LOGGER.info("Recorded auto-execute completion (execution_id=%s).", execution_id)
+        self._idempotency_seen[idempotency_key] = time.monotonic()
+        LOGGER.info(
+            "Recorded auto-execute completion (idempotency_key=%s).", idempotency_key
+        )
 
     def evaluate_canary(  # noqa: PLR0911
         self,
@@ -248,8 +323,9 @@ class SentinelExecutionService:
         Canary (dry-run) mode gets the same answer live execution would, so a
         dry-run review needs no switch that could act; the engine runs
         nothing in that mode. Nothing is counted or remembered here: the
-        engine calls ``commit_auto_execute`` once a live action has run. Not
-        a coroutine; it performs no I/O.
+        engine calls ``commit_auto_execute`` once a live action has run, or
+        where a dry run would have run it. Not a coroutine; it performs no
+        I/O.
         """
 
         def _left_to_user(reason: str) -> ActionPolicyResult:
@@ -264,6 +340,10 @@ class SentinelExecutionService:
         # 1. Autonomy level gate — auto-execute requires level 2+.
         if autonomy_level < MIN_AUTO_EXECUTE_LEVEL:
             return _left_to_user("autonomy_level_below_2")
+
+        # 1b. Stopped by the user: holds past the lowered level's duration.
+        if self.is_stopped():
+            return _left_to_user("actions_stopped")
 
         # 2. Auto-execution gate. Off: nothing to decide, the user is notified
         # as at level 1.
@@ -289,7 +369,10 @@ class SentinelExecutionService:
         dq, dq_details = self._compute_data_quality(finding, snapshot, now)
 
         def _result(
-            path: str, reason: str | None, execution_id: str | None = None
+            path: str,
+            reason: str | None,
+            execution_id: str | None = None,
+            idempotency_key: str | None = None,
         ) -> ActionPolicyResult:
             return ActionPolicyResult(
                 action_policy_path=path,
@@ -297,6 +380,7 @@ class SentinelExecutionService:
                 data_quality_details=dq_details,
                 execution_id=execution_id,
                 block_reason=reason,
+                idempotency_key=idempotency_key,
             )
 
         if dq != DATA_QUALITY_FRESH:
@@ -317,27 +401,34 @@ class SentinelExecutionService:
         if len(recent) >= max_per_hour:
             return _result(ACTION_POLICY_PROMPT_USER, "rate_limit_exceeded")
 
-        # 7. Idempotency gate.
-        execution_id = self._compute_execution_id(
-            finding.anomaly_id,
+        # 7. Idempotency gate. Keyed by the event, not only the anomaly: a
+        # plug switched on again on the same trip is a new event of the same
+        # anomaly, and its re-alert is not a repeat of the first (#1194).
+        idempotency_key = self._compute_idempotency_key(
+            occurrence_key(finding),
             ACTION_POLICY_AUTO_EXECUTE,
             self._compute_policy_version(autonomy_level),
         )
-        elapsed = time.monotonic() - self._idempotency_window_reset_at
+        execution_id = _new_execution_id(idempotency_key)
+        counted_at = self._idempotency_seen.get(idempotency_key)
         if (
-            elapsed < self._idempotency_window_seconds()
-            and execution_id in self._idempotency_seen
+            counted_at is not None
+            and time.monotonic() - counted_at < self._idempotency_window_seconds()
         ):
             LOGGER.debug(
-                "Auto-execute blocked for %s: idempotency duplicate (execution_id=%s).",
+                "Auto-execute blocked for %s: idempotency duplicate "
+                "(idempotency_key=%s).",
                 finding.anomaly_id,
-                execution_id,
+                idempotency_key,
             )
             return _result(
-                ACTION_POLICY_PROMPT_USER, "idempotency_duplicate", execution_id
+                ACTION_POLICY_PROMPT_USER,
+                "idempotency_duplicate",
+                execution_id,
+                idempotency_key,
             )
 
-        return _result(ACTION_POLICY_AUTO_EXECUTE, None, execution_id)
+        return _result(ACTION_POLICY_AUTO_EXECUTE, None, execution_id, idempotency_key)
 
     def _int_option(
         self, key: str, default: int, *, minimum: int, maximum: int | None = None
@@ -345,9 +436,9 @@ class SentinelExecutionService:
         """
         Return a whole-number option kept within its bounds.
 
-        One that is not a number is read as the default: these settings are
-        in no form yet, so a bad one was edited by hand, and raising here
-        would stop the finding from being sent at all.
+        One that is not a number is read as the default: the form stores a
+        number, so a bad one was edited by hand, and raising here would stop
+        the finding from being sent at all.
         """
         try:
             value = int(float(self._options.get(key, default)))
@@ -389,6 +480,12 @@ class SentinelExecutionService:
 
         Returns a ``(quality, details)`` tuple where quality is one of
         ``"fresh"``, ``"stale"``, or ``"unavailable"``.
+
+        An entity missing from the snapshot, or one Home Assistant holds
+        unavailable or unknown, is unavailable. One that last changed longer
+        ago than the staleness threshold is stale, except for a finding its
+        rule marked a standing condition: a plug on for two hours is the
+        condition itself, not old data (#789).
         """
         threshold_seconds = self._int_option(
             CONF_SENTINEL_STALENESS_THRESHOLD_SECONDS,
@@ -406,8 +503,13 @@ class SentinelExecutionService:
 
         for entity_id in finding.triggering_entities:
             entity = entity_map.get(entity_id)
-            if entity is None:
+            if entity is None or (
+                finding.standing_condition and entity["state"] in _NOT_REPORTING
+            ):
                 unavailable_entities.append(entity_id)
+                continue
+            if finding.standing_condition:
+                fresh_entities.append(entity_id)
                 continue
             # When it last reported: an always-on power sensor's last_changed
             # is when its current run started (#982).
@@ -438,7 +540,55 @@ class SentinelExecutionService:
     # Action gate
     # ---------------------------------------------------------------------- #
 
-    def _actions_block_reason(self, finding: AnomalyFinding) -> str | None:
+    def tap_block_reason(self, finding: AnomalyFinding) -> str | None:
+        """
+        Return why an Execute tap may not make *finding*'s calls, or None (#789).
+
+        The tap is the user's own decision, so neither the level, the
+        allowlist, the hourly limit nor the emergency stop applies: those say
+        what Sentinel may do by itself. The floor does: a malformed action, a
+        target Home Assistant cannot act on, and anything that needs a person
+        (``_critical_reason``), which only the conversation's PIN gate can
+        let through.
+        """
+        if not executable_actions(finding):
+            return "no_executable_action"
+        return self._actions_block_reason(finding, allowlist=False, strict=False)
+
+    def reverse_calls_block_reason(
+        self, calls: Mapping[str, Sequence[str]]
+    ) -> str | None:
+        """
+        Return why an Undo may not make *calls*, or None (#831).
+
+        Read as an Execute tap is (``tap_block_reason``): the user's own
+        decision, so only the floor applies, and what the calls start is read
+        as the PIN gate reads it. An automatic ``switch.turn_off`` was checked
+        for what turning off starts, not for what turning back on does: a
+        template switch's ``turn_on`` script, or an automation waiting for it
+        to come on, may open the garage.
+        """
+        from custom_components.home_generative_agent.sentinel.models import (  # noqa: PLC0415
+            FindingAction,
+        )
+
+        actions = [
+            FindingAction(service, tuple(entity_ids))
+            for service, entity_ids in calls.items()
+        ]
+        if not all(is_callable_action(action) for action in actions):
+            return "malformed_action"
+        if not actions:
+            return None
+        return self._critical_reason(actions, strict=False)
+
+    def _actions_block_reason(
+        self,
+        finding: AnomalyFinding,
+        *,
+        allowlist: bool = True,
+        strict: bool = True,
+    ) -> str | None:
         """
         Return why *finding*'s actions cannot run on their own, or None.
 
@@ -451,7 +601,10 @@ class SentinelExecutionService:
         ``service_not_allowlisted``, ``critical_action`` and
         ``relay_map_unreadable``. An empty allowlist permits nothing. A
         critical action never runs without a person, whatever the allowlist
-        says (see ``_critical_reason``).
+        says (see ``_critical_reason``). Without *allowlist* the list is not
+        read (an Execute tap, see ``tap_block_reason``). Without *strict* what
+        the actions start is read the way the PIN gate reads it for a person
+        asking (see ``StoredActionCheck``).
         """
         actions = executable_actions(finding)
         if not all(is_callable_action(action) for action in actions):
@@ -460,6 +613,12 @@ class SentinelExecutionService:
         if (missing := self._unavailable_targets(actions)) is not None:
             LOGGER.debug("Auto-execute blocked: %s cannot be acted on.", missing)
             return "target_unavailable"
+        if allowlist and (reason := self._allowlist_reason(actions)) is not None:
+            return reason
+        return self._critical_reason(actions, strict=strict)
+
+    def _allowlist_reason(self, actions: list[FindingAction]) -> str | None:
+        """Return ``service_not_allowlisted`` if any of *actions* is not allowed."""
         allowed = self._allowed_services()
         for action in actions:
             service = action.service
@@ -470,7 +629,7 @@ class SentinelExecutionService:
                     allowed,
                 )
                 return "service_not_allowlisted"
-        return self._critical_reason(actions)
+        return None
 
     def _unavailable_targets(self, actions: list[FindingAction]) -> str | None:
         """
@@ -491,7 +650,9 @@ class SentinelExecutionService:
                     return entity_id
         return None
 
-    def _critical_reason(self, actions: list[FindingAction]) -> str | None:
+    def _critical_reason(
+        self, actions: list[FindingAction], *, strict: bool = True
+    ) -> str | None:
         """
         Return why *actions* need a person, or None.
 
@@ -524,7 +685,7 @@ class SentinelExecutionService:
                 return "critical_action"
             if (reason := self._relay_reason(actions)) is not None:
                 return reason
-            return "critical_action" if self._rules_bar(actions) else None
+            return self._rules_reason(actions, strict=strict)
         except Exception:
             LOGGER.exception(
                 "Auto-execute blocked: could not check whether %s needs a person.",
@@ -575,8 +736,19 @@ class SentinelExecutionService:
             return "critical_action"
         return None
 
-    def _rules_bar(self, actions: list[FindingAction]) -> bool:
-        """Return True if a PIN rule covers *actions* or what they start."""
+    def _rules_reason(
+        self, actions: list[FindingAction], *, strict: bool = True
+    ) -> str | None:
+        """
+        Return why a PIN rule or the floor holds *actions* or what they start.
+
+        ``critical_action``, or ``started_step_unreadable`` when only the
+        strict reading holds them (``strict``, for an automatic action: see
+        ``StoredActionCheck``): an automation they start has a step that
+        cannot be read ahead, and nothing it can read is critical. That one
+        is logged once per set of automations, naming them, since nothing
+        else tells the user why a plug is never switched off.
+        """
         from custom_components.home_generative_agent.agent.automation_pin import (  # noqa: PLC0415
             find_critical_automation_calls,
         )
@@ -584,6 +756,7 @@ class SentinelExecutionService:
             resolve_critical_action_policy,
         )
         from custom_components.home_generative_agent.agent.indirect_pin import (  # noqa: PLC0415
+            collect_started_automations,
             stored_action_calls,
         )
         from custom_components.home_generative_agent.agent.rule_entities import (  # noqa: PLC0415
@@ -607,43 +780,88 @@ class SentinelExecutionService:
         ]
         # What the call starts runs too: a template switch's actions, a
         # button's or an automation it triggers, which can open the garage.
-        # The PIN gate follows them, and so does Sentinel (#831).
-        found = find_critical_automation_calls(
-            {"actions": steps}, rules
-        ) or stored_action_calls(self._hass, steps, rules)
-        if found:
+        # The PIN gate follows them, and so does Sentinel (#831). An
+        # automatic action reads them strictly: a step in a started
+        # automation that cannot be read ahead (a templated service, an event
+        # it fires) holds it, since no one is there to answer for it. An
+        # Execute tap has a person asking, and is read as the PIN gate reads.
+        # A call with no target, which could start a `call_service`
+        # automation the check cannot reach from its targets, never gets
+        # here: ``is_callable_action`` refuses it.
+        if found := find_critical_automation_calls({"actions": steps}, rules):
             LOGGER.debug(
                 "Auto-execute blocked: critical action %s.",
                 "; ".join(call.describe() for call in found),
             )
-        return bool(found)
+            return "critical_action"
+        with collect_started_automations() as started:
+            found = stored_action_calls(self._hass, steps, rules, strict=strict)
+        if not found and strict:
+            # The strict reading is never weaker than the PIN gate's: a call
+            # it opens and the lenient one holds is held (#831 review).
+            found = stored_action_calls(self._hass, steps, rules)
+            if found:
+                LOGGER.debug(
+                    "Auto-execute blocked: what it starts, %s.",
+                    "; ".join(call.describe() for call in found),
+                )
+                return "critical_action"
+        if not found:
+            return None
+        LOGGER.debug(
+            "Auto-execute blocked: what it starts, %s.",
+            "; ".join(call.describe() for call in found),
+        )
+        if strict and not stored_action_calls(self._hass, steps, rules):
+            self._warn_unreadable_started(actions, started)
+            return "started_step_unreadable"
+        return "critical_action"
+
+    def _warn_unreadable_started(
+        self, actions: list[FindingAction], started: list[str]
+    ) -> None:
+        """
+        Log, once per set, the automations whose steps hold *actions*.
+
+        Once per set of services and automations while Home Assistant runs;
+        the check stops at the first automation that holds, so a second one
+        is named once the first is fixed.
+        """
+        names = tuple(sorted(set(started))) or ("an automation it starts",)
+        key = (*sorted({a.service for a in actions}), *names)
+        if key in self._unreadable_started_logged:
+            return
+        self._unreadable_started_logged.add(key)
+        LOGGER.warning(
+            "Sentinel runs no automatic %s while a step it would start cannot "
+            "be read ahead (a templated action, an event it fires) in: %s.",
+            ", ".join(sorted({a.service for a in actions})),
+            "; ".join(names),
+        )
 
     # ---------------------------------------------------------------------- #
     # Idempotency
     # ---------------------------------------------------------------------- #
 
-    def _refresh_idempotency_window(self) -> None:
-        """Reset the seen-set when the current time bucket rolls over."""
-        now_monotonic = time.monotonic()
-        elapsed = now_monotonic - self._idempotency_window_reset_at
-        if elapsed >= self._idempotency_window_seconds():
-            self._idempotency_seen.clear()
-            self._idempotency_window_reset_at = now_monotonic
+    def _prune_idempotency_seen(self) -> None:
+        """Forget the keys whose window has passed, to bound memory."""
+        cutoff = time.monotonic() - self._idempotency_window_seconds()
+        for key in [k for k, at in self._idempotency_seen.items() if at <= cutoff]:
+            del self._idempotency_seen[key]
 
-    def _compute_execution_id(
-        self,
-        anomaly_id: str,
+    @staticmethod
+    def _compute_idempotency_key(
+        occurrence: str,
         action_policy_path: str,
         policy_version: str,
     ) -> str:
         """
-        Compute a stable idempotency key for an auto-execute decision.
+        Compute the repeat guard's key for an auto-execute decision.
 
-        ``sha256(anomaly_id + ":" + action_policy_path + ":" + policy_version
-                 + ":" + window_bucket)``
+        ``sha256(occurrence + ":" + action_policy_path + ":" + policy_version)``,
+        where *occurrence* is ``occurrence_key(finding)``.
         """
-        window_bucket = int(time.time() / self._idempotency_window_seconds())
-        raw = f"{anomaly_id}:{action_policy_path}:{policy_version}:{window_bucket}"
+        raw = f"{occurrence}:{action_policy_path}:{policy_version}"
         return hashlib.sha256(raw.encode()).hexdigest()
 
     def _compute_policy_version(self, autonomy_level: int) -> str:

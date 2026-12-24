@@ -192,9 +192,9 @@
             "instructions": "Voice instructions (optional)"
           },
           "data_description": {
-            "voice": "OpenAI: alloy, ash, ballad, cedar, coral, echo, fable, marin, nova, onyx, sage, shimmer, or verse. Local: a voice id the server's model provides, e.g. af_heart for Kokoro.",
-            "speed": "Playback speed multiplier, 0.25 to 4.0. 1.0 is normal speed.",
-            "instructions": "How the voice should sound, e.g. tone or pacing. Used only by OpenAI gpt-4o-mini-tts models; ignored elsewhere."
+            "voice": "OpenAI gpt-realtime-2.1-mini: alloy, ash, ballad, cedar, coral, echo, marin, sage, shimmer, or verse (marin and cedar sound best; fable, nova and onyx are spoken as marin). The older OpenAI models also have fable, nova and onyx. Local: a voice id the server's model provides, e.g. af_heart for Kokoro.",
+            "speed": "Playback speed multiplier, 0.25 to 4.0. 1.0 is normal speed. gpt-realtime-2.1-mini goes no faster than 1.5.",
+            "instructions": "How the voice should sound, e.g. tone or pacing. Used only by the OpenAI models gpt-realtime-2.1-mini and gpt-4o-mini-tts; ignored elsewhere."
           }
         }
       },
@@ -237,10 +237,15 @@
             "sentinel_baseline_sustained_minutes": "Cyclical load gate: minutes above threshold before alerting (0 = disabled)",
             "sentinel_appliance_power_threshold_w": "Appliance power rule: power threshold (W)",
             "sentinel_appliance_duration_min": "Appliance power rule: duration before alert (minutes)",
+            "sentinel_away_plugs": "Розетки, за которыми следить, когда никого нет дома",
+            "sentinel_away_plug_delay_min": "Правило розеток: через сколько минут отсутствия оповещать",
             "explain_enabled": "Enable LLM explanations for sentinel findings",
             "sentinel_require_pin_for_level_increase": "Require PIN for autonomy level increases",
             "sentinel_autonomy_level": "Autonomy level",
             "sentinel_runtime_override_ttl_minutes": "Autonomy override duration (minutes)",
+            "sentinel_auto_exec_canary_mode": "Пробный режим автоматических действий",
+            "sentinel_auto_execute_allowed_services": "Разрешённые автоматические действия",
+            "sentinel_auto_execute_max_actions_per_hour": "Не больше автоматических действий в час",
             "sentinel_daily_digest_enabled": "Enable daily digest notification",
             "sentinel_daily_digest_time": "Daily digest time (HH:MM:SS)",
             "sentinel_persistent_record": "Also keep each pushed alert's full text in Home Assistant notifications",
@@ -396,8 +401,13 @@
       "options": {
         "0": "0 – Passive (no finding alerts)",
         "1": "1 – Notify (default)",
-        "2": "2 – Notify (automatic actions: future)",
-        "3": "3 – Notify (automatic actions: future)"
+        "2": "2 – Notify (automatic actions: dry run only)",
+        "3": "3 – Notify (automatic actions: dry run only)"
+      }
+    },
+    "sentinel_auto_execute_allowed_services": {
+      "options": {
+        "switch_turn_off": "Выключить розетку из списка, оставленную включённой, когда никого нет дома"
       }
     }
   },

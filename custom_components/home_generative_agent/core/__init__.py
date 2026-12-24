@@ -2,7 +2,6 @@
 
 from .conversation_helpers import (
     _convert_schema_json_to_yaml,
-    _fix_entity_ids_in_text,
     _is_dashboard_request,
     _maybe_fix_dashboard_entities,
     _resolve_entity_id,
@@ -23,6 +22,7 @@ from .utils import (
     extract_final,
     gemini_healthy,
     gemini_sampling_configurable,
+    gemini_served_model,
     generate_embeddings,
     is_gemini_3_or_later,
     list_mobile_notify_services,
@@ -71,7 +71,6 @@ __all__ = [
     "RecognizedPeopleSensor",
     "VideoAnalyzer",
     "_convert_schema_json_to_yaml",
-    "_fix_entity_ids_in_text",
     "_is_dashboard_request",
     "_maybe_fix_dashboard_entities",
     "_resolve_entity_id",
@@ -93,6 +92,7 @@ __all__ = [
     "format_subject",
     "gemini_healthy",
     "gemini_sampling_configurable",
+    "gemini_served_model",
     "generate_embeddings",
     "hamming64",
     "has_human_terms",

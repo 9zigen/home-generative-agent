@@ -57,6 +57,13 @@ class DummyRuleRegistry:
             self._rules.append(rule_spec)
         return self._add_result
 
+    async def async_replace_rule(self, rule_spec: dict[str, Any]) -> bool:
+        for idx, rule in enumerate(self._rules):
+            if rule.get("rule_id") == rule_spec.get("rule_id"):
+                self._rules[idx] = rule_spec
+                return True
+        return False
+
     async def async_set_rule_enabled(self, rule_id: str, *, enabled: bool) -> bool:
         _ = (rule_id, enabled)
         return True
@@ -93,11 +100,13 @@ def _make_entry(
 
 @pytest.mark.asyncio
 async def test_trigger_sentinel_discovery_service_runs_engine() -> None:
-    discovery_engine = SimpleNamespace(async_run_now=AsyncMock(return_value=True))
+    discovery_engine = SimpleNamespace(
+        async_run_now=AsyncMock(return_value=True), last_outcome="timeout"
+    )
     entry = _make_entry(discovery_engine=discovery_engine)
     response = await _hga_component._trigger_sentinel_discovery(entry)
 
-    assert response == {"status": "ok"}
+    assert response == {"status": "ok", "outcome": "timeout"}
     discovery_engine.async_run_now.assert_awaited_once()
 
 
@@ -691,6 +700,7 @@ async def test_approve_rule_proposal_cover_requires_template_match(hass) -> None
     it as already-active (issue #518 verification review P1).
     """
     hass.states.async_set("binary_sensor.kitchen_motion", "off")
+    hass.states.async_set("camera.kitchen", "idle")
     record = {
         "candidate_id": "kitchen_motion_no_camera",
         "candidate": {
@@ -1369,3 +1379,412 @@ async def test_network_inventory_services(
     assert (await handlers["sentinel_get_network_inventory"](_call({})))[
         "status"
     ] == "unavailable"
+
+
+def _freeze_proposal_record() -> dict[str, Any]:
+    return {
+        "candidate_id": "crawlspace_freeze_risk",
+        "candidate": {
+            "candidate_id": "crawlspace_freeze_risk",
+            "title": "Crawlspace Freeze Risk",
+            "summary": "Crawlspace temperature drops below 3.",
+            "pattern": "sensor.crawlspace_temperature state",
+            "suggested_type": "environment",
+            "confidence_hint": 0.7,
+            "evidence_paths": [
+                "entities[entity_id=sensor.crawlspace_temperature].state"
+            ],
+        },
+        "notes": "",
+        "status": "approved",
+    }
+
+
+@pytest.mark.asyncio
+async def test_approving_again_replaces_a_rule_of_another_kind(hass) -> None:
+    """
+    The old unusual-value rule was called a cover (#958 review).
+
+    A "drops below 3" proposal approved before #958 registered a
+    baseline_deviation rule under the id the proposal still maps to.
+    """
+    proposal_store = ProposalStore(hass)
+    await proposal_store.async_append(_freeze_proposal_record())
+    old_rule = {
+        "rule_id": "crawlspace_freeze_risk",
+        "template_id": "baseline_deviation",
+        "params": {"entity_id": "sensor.crawlspace_temperature"},
+        "enabled": False,
+    }
+    registry = DummyRuleRegistry(rules=[old_rule])
+    sentinel = SimpleNamespace(async_run_now=AsyncMock(return_value=True))
+    entry = _make_entry(
+        proposal_store=proposal_store, rule_registry=registry, sentinel=sentinel
+    )
+    # The user had silenced the old rule; the new one must not inherit it.
+    snoozed = {"crawlspace_freeze_risk": {"until": "permanent"}, "other": {}}
+    entry.runtime_data.suppression = SimpleNamespace(
+        state=SimpleNamespace(snoozed_until=snoozed),
+        async_save=AsyncMock(return_value=True),
+    )
+
+    response = await _hga_component._approve_rule_proposal(
+        entry, candidate_id="crawlspace_freeze_risk"
+    )
+
+    assert response["status"] == "ok"
+    assert response["replaced_template_id"] == "baseline_deviation"
+    rules = registry.list_rules()
+    assert [rule["template_id"] for rule in rules] == ["sensor_threshold_condition"]
+    assert rules[0]["rule_id"] == "crawlspace_freeze_risk"
+    assert rules[0]["params"]["below"] is True
+    assert rules[0]["params"]["threshold"] == 3.0
+    assert rules[0].get("enabled", True) is True
+    assert snoozed == {"other": {}}
+    entry.runtime_data.suppression.async_save.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_shared_rule_id_alone_does_not_replace_a_rule(hass) -> None:
+    """Two model-written slugs can collide; the unrelated rule stands."""
+    proposal_store = ProposalStore(hass)
+    await proposal_store.async_append(_freeze_proposal_record())
+    unrelated = {
+        "rule_id": "crawlspace_freeze_risk",
+        "template_id": "baseline_deviation",
+        "params": {"entity_id": "sensor.garage_temperature"},
+        "enabled": False,
+    }
+    registry = DummyRuleRegistry(rules=[unrelated])
+    entry = _make_entry(
+        proposal_store=proposal_store,
+        rule_registry=registry,
+        sentinel=SimpleNamespace(async_run_now=AsyncMock(return_value=True)),
+    )
+
+    response = await _hga_component._approve_rule_proposal(
+        entry, candidate_id="crawlspace_freeze_risk"
+    )
+
+    assert response["status"] == "covered_by_existing_rule"
+    assert registry.list_rules() == [unrelated]
+
+
+@pytest.mark.asyncio
+async def test_approving_again_keeps_a_rule_of_the_same_kind(hass) -> None:
+    """Only a rule of another kind is replaced; the same kind is a cover."""
+    proposal_store = ProposalStore(hass)
+    await proposal_store.async_append(_freeze_proposal_record())
+    current_rule = {
+        "rule_id": "crawlspace_freeze_risk",
+        "template_id": "sensor_threshold_condition",
+        "params": {
+            "sensor_entity_id": "sensor.crawlspace_temperature",
+            "threshold": 5.0,
+            "below": True,
+        },
+        "enabled": True,
+    }
+    registry = DummyRuleRegistry(rules=[current_rule])
+    entry = _make_entry(
+        proposal_store=proposal_store,
+        rule_registry=registry,
+        sentinel=SimpleNamespace(async_run_now=AsyncMock(return_value=True)),
+    )
+
+    response = await _hga_component._approve_rule_proposal(
+        entry, candidate_id="crawlspace_freeze_risk"
+    )
+
+    assert response["status"] == "covered_by_existing_rule"
+    assert registry.list_rules() == [current_rule]
+
+
+@pytest.mark.asyncio
+async def test_a_threshold_rule_gives_way_to_the_statistical_reading(hass) -> None:
+    """The other direction: "above 2 standard deviations" was threshold 2."""
+    proposal_store = ProposalStore(hass)
+    record = _freeze_proposal_record()
+    record["candidate"]["summary"] = (
+        "Crawlspace temperature rises above 2 standard deviations from its mean."
+    )
+    await proposal_store.async_append(record)
+    old_rule = {
+        "rule_id": "crawlspace_freeze_risk",
+        "template_id": "sensor_threshold_condition",
+        "params": {
+            "sensor_entity_id": "sensor.crawlspace_temperature",
+            "threshold": 2.0,
+        },
+    }
+    registry = DummyRuleRegistry(rules=[old_rule])
+    entry = _make_entry(
+        proposal_store=proposal_store,
+        rule_registry=registry,
+        sentinel=SimpleNamespace(async_run_now=AsyncMock(return_value=True)),
+    )
+
+    response = await _hga_component._approve_rule_proposal(
+        entry, candidate_id="crawlspace_freeze_risk"
+    )
+
+    assert response["status"] == "ok"
+    assert response["replaced_template_id"] == "sensor_threshold_condition"
+    assert [rule["template_id"] for rule in registry.list_rules()] == [
+        "baseline_deviation"
+    ]
+
+
+def _statistical_record() -> dict[str, Any]:
+    record = _freeze_proposal_record()
+    record["candidate"]["summary"] = "Crawlspace temperature is unusual."
+    return record
+
+
+def _time_of_day_record() -> dict[str, Any]:
+    record = _freeze_proposal_record()
+    record["candidate"]["summary"] = (
+        "Crawlspace temperature is unusual for the time of day."
+    )
+    return record
+
+
+async def _approve_numeric(
+    hass: Any, record: dict[str, Any]
+) -> tuple[dict[str, Any], DummyRuleRegistry, ProposalStore]:
+    proposal_store = ProposalStore(hass)
+    # A draft: the helper's record is one approved before.
+    await proposal_store.async_append({**record, "status": "draft"})
+    registry = DummyRuleRegistry()
+    entry = _make_entry(
+        proposal_store=proposal_store,
+        rule_registry=registry,
+        sentinel=SimpleNamespace(async_run_now=AsyncMock(return_value=True)),
+    )
+    response = await _hga_component._approve_rule_proposal(
+        entry, hass=hass, candidate_id="crawlspace_freeze_risk"
+    )
+    return response, registry, proposal_store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("make_record", "template_id"),
+    [
+        (_freeze_proposal_record, "sensor_threshold_condition"),
+        (_statistical_record, "baseline_deviation"),
+        (_time_of_day_record, "time_of_day_anomaly"),
+    ],
+)
+async def test_approval_refuses_a_numeric_rule_on_a_sensor_that_does_not_exist(
+    hass, make_record, template_id
+) -> None:
+    """A made-up sensor ID registered a rule that never fires (#1198)."""
+    response, registry, proposal_store = await _approve_numeric(hass, make_record())
+
+    assert response["status"] == "unsupported"
+    assert response["reason_code"] == "entities_unresolved"
+    assert response["details"] == {
+        "unresolved_entity_ids": ["sensor.crawlspace_temperature"]
+    }
+    assert registry.added_rules == []
+    stored = proposal_store.find_by_candidate_id("crawlspace_freeze_risk")
+    assert stored is not None
+    assert stored["status"] == "unsupported"
+    assert stored["normalization_reason"] == "entities_unresolved"
+
+    # The same proposal approves once the sensor is there.
+    hass.states.async_set(
+        "sensor.crawlspace_temperature", "4.5", {"device_class": "temperature"}
+    )
+    response, registry, _ = await _approve_numeric(hass, make_record())
+    assert response["status"] == "ok"
+    assert [rule["template_id"] for rule in registry.added_rules] == [template_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "attributes"),
+    [
+        ("frozen", {}),
+        ("2026-12-14T08:00:00+00:00", {"device_class": "timestamp"}),
+        ("unknown", {"device_class": "enum", "options": ["ok", "frozen"]}),
+        ("unavailable", {"device_class": "timestamp"}),
+    ],
+)
+@pytest.mark.parametrize(
+    "make_record", [_freeze_proposal_record, _statistical_record, _time_of_day_record]
+)
+async def test_approval_refuses_a_numeric_rule_on_a_sensor_with_no_number(
+    hass, make_record, state, attributes
+) -> None:
+    """The evaluators skip a state they cannot read as a number."""
+    hass.states.async_set("sensor.crawlspace_temperature", state, attributes)
+
+    response, registry, proposal_store = await _approve_numeric(hass, make_record())
+
+    assert response["status"] == "unsupported"
+    assert response["reason_code"] == "not_numeric_sensor"
+    assert registry.added_rules == []
+    stored = proposal_store.find_by_candidate_id("crawlspace_freeze_risk")
+    assert stored is not None
+    assert stored["normalization_reason"] == "not_numeric_sensor"
+    assert stored["unresolved_entity_ids"] == ["sensor.crawlspace_temperature"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "attributes"),
+    [
+        ("unavailable", {"unit_of_measurement": "°C"}),
+        ("unknown", {}),
+        ("0", {}),
+        ("-12.5", {"unit_of_measurement": "°C"}),
+        # A real sensor reports this for a moment.
+        ("nan", {"device_class": "temperature"}),
+        # The evaluators read a number whatever the class says.
+        ("3", {"device_class": "enum", "options": ["3", "4"]}),
+        # Metadata an integration got wrong must not break approval.
+        ("3", {"device_class": ["power"]}),
+        ("unknown", {"device_class": ["power"]}),
+    ],
+)
+async def test_approval_accepts_a_numeric_rule_on_an_offline_or_numeric_sensor(
+    hass, state, attributes
+) -> None:
+    """A sensor that is only offline at approval is still a real target."""
+    hass.states.async_set("sensor.crawlspace_temperature", state, attributes)
+
+    response, registry, _ = await _approve_numeric(hass, _freeze_proposal_record())
+
+    assert response["status"] == "ok"
+    assert len(registry.added_rules) == 1
+
+
+def _camera_proposal_record(camera_path: str) -> dict[str, Any]:
+    candidate = {
+        "candidate_id": "frontporch_camera_stranger_activity_home",
+        "title": "Unknown person on front porch camera while home",
+        "summary": "Front porch camera saw an unrecognized person while someone is home.",
+        "pattern": "unknown person while home",
+        "suggested_type": "security",
+        "confidence_hint": 0.7,
+        "evidence_paths": ["derived.anyone_home", camera_path],
+    }
+    return {
+        "candidate_id": candidate["candidate_id"],
+        "candidate": candidate,
+        "notes": "",
+        "status": "draft",
+    }
+
+
+async def _approve_camera(
+    hass: Any, record: dict[str, Any]
+) -> tuple[dict[str, Any], DummyRuleRegistry, ProposalStore]:
+    proposal_store = ProposalStore(hass)
+    await proposal_store.async_append(record)
+    registry = DummyRuleRegistry()
+    entry = _make_entry(
+        proposal_store=proposal_store,
+        rule_registry=registry,
+        sentinel=SimpleNamespace(async_run_now=AsyncMock(return_value=True)),
+    )
+    response = await _hga_component._approve_rule_proposal(
+        entry, hass=hass, candidate_id=record["candidate_id"]
+    )
+    return response, registry, proposal_store
+
+
+@pytest.mark.asyncio
+async def test_approval_refuses_a_camera_rule_on_a_camera_that_does_not_exist(
+    hass,
+) -> None:
+    """A rule on a made-up camera never fires (#1220)."""
+    record = _camera_proposal_record(
+        "entities[entity_ids contains camera.frontporch].recognized_people"
+    )
+    response, registry, proposal_store = await _approve_camera(hass, record)
+
+    assert response["status"] == "unsupported"
+    assert response["reason_code"] == "entities_unresolved"
+    assert response["details"] == {"unresolved_entity_ids": ["camera.frontporch"]}
+    assert registry.added_rules == []
+    stored = proposal_store.find_by_candidate_id(record["candidate_id"])
+    assert stored is not None
+    assert stored["status"] == "unsupported"
+    assert stored["normalization_reason"] == "entities_unresolved"
+
+    # The same proposal approves once the camera is there, even offline.
+    hass.states.async_set("camera.frontporch", "unavailable")
+    response, registry, _ = await _approve_camera(hass, record)
+    assert response["status"] == "ok"
+    assert [rule["params"] for rule in registry.added_rules] == [
+        {"camera_entity_id": "camera.frontporch"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_approval_of_an_any_camera_rule_checks_no_camera(hass) -> None:
+    """A rule for any camera names none, so there is nothing to look up."""
+    response, registry, _ = await _approve_camera(
+        hass, _camera_proposal_record("derived.is_night")
+    )
+
+    assert response["status"] == "ok"
+    assert [rule["params"] for rule in registry.added_rules] == [
+        {"camera_selector": "any"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_numeric_sensor_check_leaves_other_templates_alone(hass) -> None:
+    """Only the three templates that read one number are checked."""
+    normalized = SimpleNamespace(
+        template_id="entity_staleness", params={"entity_id": "sensor.gone"}
+    )
+    assert (
+        await _hga_component._validate_numeric_sensor_params(
+            hass=hass,
+            proposal_store=SimpleNamespace(async_update_status=AsyncMock()),
+            candidate_id="c",
+            notes="",
+            normalized=normalized,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_refused_reapproval_keeps_the_approved_record(hass) -> None:
+    """
+    The old rule is still registered, so its record stays approved.
+
+    A record turned "unsupported" is removed after 30 days, and with it the
+    history of the rule it produced.
+    """
+    proposal_store = ProposalStore(hass)
+    await proposal_store.async_append(_freeze_proposal_record())
+    old_rule = {
+        "rule_id": "crawlspace_freeze_risk",
+        "template_id": "baseline_deviation",
+        "params": {"entity_id": "sensor.crawlspace_temperature"},
+    }
+    registry = DummyRuleRegistry(rules=[old_rule])
+    entry = _make_entry(
+        proposal_store=proposal_store,
+        rule_registry=registry,
+        sentinel=SimpleNamespace(async_run_now=AsyncMock(return_value=True)),
+    )
+
+    response = await _hga_component._approve_rule_proposal(
+        entry, hass=hass, candidate_id="crawlspace_freeze_risk"
+    )
+
+    assert response["status"] == "unsupported"
+    assert response["reason_code"] == "entities_unresolved"
+    assert registry.list_rules() == [old_rule]
+    stored = proposal_store.find_by_candidate_id("crawlspace_freeze_risk")
+    assert stored is not None
+    assert stored["status"] == "approved"
+    assert "normalization_reason" not in stored

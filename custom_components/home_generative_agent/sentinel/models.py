@@ -245,6 +245,10 @@ class AnomalyFinding:
     detected_at: datetime = field(default_factory=dt_util.utcnow)
     # What Sentinel may call by itself for this finding, gates permitting.
     actions: tuple[FindingAction, ...] = ()
+    # Set by rule code for a condition that holds (a plug still on): how long
+    # ago its entities last changed says how long it has held, not that the
+    # data is old, so the action gate does not read their age (#789).
+    standing_condition: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         """Serialize the finding for storage/notifications."""
@@ -269,6 +273,10 @@ class AnomalyFinding:
 
 # The evidence key naming the inventory ids a Trust device tap trusts.
 TRUST_DEVICE_IDS_KEY = "device_ids"
+# The evidence key naming the plugs of a plug alert switched from off to on
+# again since an alert about them went out, each with that change of state
+# (#789). A new event of the same anomaly: see ``occurrence_key``.
+SWITCHED_ON_AGAIN_EVIDENCE_KEY = "switched_on_again"
 
 # A custom (lambda) rule's condition is free-form, so its template label
 # ("Custom rule alert") says nothing about what fired: the rule's own name is
@@ -478,3 +486,28 @@ def trust_device_ids(finding: AnomalyFinding) -> list[str]:
         for d in finding.evidence.get(TRUST_DEVICE_IDS_KEY) or []
         if isinstance(d, str)
     ]
+
+
+# The call that puts back what an automatic action did, per service, and the
+# state its targets report once the action worked. A service with no entry
+# here gets no Undo button and no check afterwards (#789).
+REVERSE_SERVICE: dict[str, str] = {"switch.turn_off": "switch.turn_on"}
+STATE_AFTER_SERVICE: dict[str, str] = {
+    "switch.turn_off": "off",
+    "switch.turn_on": "on",
+}
+
+
+def occurrence_key(finding: AnomalyFinding) -> str:
+    """
+    Return the anomaly id, told apart for each new event of the same anomaly.
+
+    A plug switched on again on the same trip is the same anomaly with a new
+    event (#789): the notifier's repeat window and triage's remembered answer
+    must not take it for the alert already sent or judged.
+    """
+    switched = finding.evidence.get(SWITCHED_ON_AGAIN_EVIDENCE_KEY)
+    if not isinstance(switched, dict) or not switched:
+        return finding.anomaly_id
+    events = ",".join(sorted(f"{plug}@{at}" for plug, at in switched.items()))
+    return f"{finding.anomaly_id}|{events}"

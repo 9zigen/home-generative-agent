@@ -25,6 +25,11 @@ const HGA_PROPOSALS_I18N = {
     status: "Status",
     rule_id: "Rule ID",
     covered_rule: "Covered Rule",
+    threshold_rule_above: "Alerts when {sensor} is above {value}",
+    threshold_rule_below: "Alerts when {sensor} is below {value}",
+    threshold_only_night: "only at night",
+    threshold_only_away: "only when nobody is home",
+    threshold_only_home: "only when someone is home",
     rule_state: "Rule State",
     reason: "Reason",
     semantic_key: "Semantic Key",
@@ -109,6 +114,11 @@ const HGA_PROPOSALS_I18N = {
     status: "Stav",
     rule_id: "ID pravidla",
     covered_rule: "Pokryto pravidlem",
+    threshold_rule_above: "Upozorní, když {sensor} překročí {value}",
+    threshold_rule_below: "Upozorní, když {sensor} klesne pod {value}",
+    threshold_only_night: "jen v noci",
+    threshold_only_away: "jen když nikdo není doma",
+    threshold_only_home: "jen když je někdo doma",
     rule_state: "Stav pravidla",
     reason: "Důvod",
     semantic_key: "Sémantický klíč",
@@ -196,6 +206,11 @@ const HGA_PROPOSALS_I18N = {
     status: "状态",
     rule_id: "规则 ID",
     covered_rule: "已覆盖的规则",
+    threshold_rule_above: "当 {sensor} 高于 {value} 时提醒",
+    threshold_rule_below: "当 {sensor} 低于 {value} 时提醒",
+    threshold_only_night: "仅在夜间",
+    threshold_only_away: "仅在无人在家时",
+    threshold_only_home: "仅在有人在家时",
     rule_state: "规则状态",
     reason: "原因",
     semantic_key: "语义键",
@@ -253,6 +268,83 @@ const HGA_PROPOSALS_I18N = {
   },
 };
 
+// Mirrors the inactivity check in sentinel/evidence_paths.py (issues #1162,
+// #1166); test_inactivity_signal_parity.py runs one table of examples
+// through both. Python's \w, \d, \s and \b are Unicode-aware and JS's are
+// not, even with the u flag (issue #961: locale prose), so the sources spell
+// them out: {W} is a word character, {D} a digit and {S} a space (each the
+// inside of a character class), {B} a word start and {E} a word end. {B}
+// consumes the character before the word rather than using a lookbehind
+// (Safari < 16.4 has none), which is fine for a yes/no test. The patterns
+// are built once, on first use.
+let hgaInactivityPatterns = null;
+
+function hgaInactivityRe(source) {
+  return new RegExp(
+    source
+      .replaceAll("{B}", "(?:^|[^{W}])")
+      .replaceAll("{E}", "(?![{W}])")
+      .replaceAll("{W}", String.raw`\p{L}\p{N}_`)
+      .replaceAll("{D}", String.raw`\p{Nd}`)
+      .replaceAll(
+        "{S}",
+        String.raw`\t\n\v\f\r\x1c-\x1f \x85\xa0  -     　`
+      ),
+    "u"
+  );
+}
+
+function hgaGetInactivityPatterns() {
+  if (hgaInactivityPatterns) {
+    return hgaInactivityPatterns;
+  }
+  // A token containing a motion word, optionally followed by "sensor"; not a
+  // camera entity. The motion word sits in a lookahead so the token is
+  // scanned once, as in evidence_paths.py. (?:^|[^{W}.]) stands for Python's (?<![\w.]).
+  // After a space Python's lookbehind always holds, so the "no activity"
+  // phrase uses the token alone; a leading boundary there would have to
+  // consume the space the phrase already matched.
+  const token =
+    String.raw`(?!camera\.)(?=[{W}.]*?(?:motion|movement|occupancy|pir|vmd))[{W}.]+` +
+    String.raw`(?:[{S}]+sensors?)?`;
+  const subject = String.raw`(?:^|[^{W}.])` + token;
+  hgaInactivityPatterns = {
+    negatedMotion: hgaInactivityRe(
+      String.raw`{B}(?:no|without|zero|lack of|absence of)[{S}-]+(?:[{W}’']+[{S}]+){0,2}?` +
+        String.raw`(?:motion|movement){E}` +
+        String.raw`|{B}(?:motion|movement)[{S}]+(?:[{W}’']+[{S}]+){0,2}?` +
+        String.raw`(?:not|never|[{W}]+n[’']t){E}` +
+        String.raw`|(?:{B}not|{B}never|n[’']t)[{S}]+(?:been[{S}]+)?` +
+        String.raw`(?:detect|report|sens|see|seen|register|trigger)[{W}]*[{S}]+` +
+        String.raw`(?:[{W}’']+[{S}]+){0,2}?(?:motion|movement){E}` +
+        String.raw`|{B}inactiv(?:e|ity){E}|{B}motionless{E}`
+    ),
+    duration: hgaInactivityRe(
+      String.raw`{B}(?:[{D}]+(?:\.[{D}]+)?|an?|one|two|three|four|five|six|eight|ten|twelve` +
+        String.raw`|several|many|few|couple(?:[{S}]+of)?)[{S}]*-?[{S}]*` +
+        String.raw`(?:min(?:ute)?s?|h|hrs?|hours?|days?|weeks?){E}` +
+        String.raw`|{B}since[{S}]+(?:yesterday|last[{S}]+[{W}]+|this[{S}]+[{W}]+|[{D}])`
+    ),
+    spaces: hgaInactivityRe(String.raw`[{S}]+`),
+    span: hgaInactivityRe(
+      String.raw`{B}all[{S}]+(?:day|night|week|weekend|morning|afternoon|evening){E}` +
+        String.raw`|{B}today{E}|{B}overnight{E}`
+    ),
+    noActivity: hgaInactivityRe(
+      String.raw`{B}no[{S}]+activity{E}(?:[{S}]+[{W}'.]+){0,6}?[{S}]+(?:on|from|at|by)[{S}]+` +
+        String.raw`(?:(?!(?:camera|cam|video){E})[{W}']+[{S}]+){0,2}?${token}`
+    ),
+    attachedAbsence: hgaInactivityRe(
+      String.raw`${subject}[{S}]+(?:stayed|remained)[{S}]+(?:off|idle|clear|quiet|inactive){E}` +
+        String.raw`|${subject}[{S}]+(?:has|have)[{S}]+been[{S}]+(?:idle|inactive|quiet){E}` +
+        String.raw`|${subject}[{S}]+(?:reports|detects|registers|sees)[{S}]+no[{S}]+motion{E}` +
+        String.raw`|{B}(?:if|when|whenever|unless)[{S}]+no[{S}]+motion[{S}]+(?:is|was|has[{S}]+been)[{S}]+` +
+        String.raw`detected{E}`
+    ),
+  };
+  return hgaInactivityPatterns;
+}
+
 class HgaProposalsCard extends HTMLElement {
   static RULE_REQUEST_URL =
     "https://github.com/goruck/home-generative-agent/issues/new";
@@ -297,6 +389,7 @@ class HgaProposalsCard extends HTMLElement {
         .meta { color: #666; font-size: 12px; overflow-wrap: anywhere; }
         .warn { color: #b45309; font-size: 12px; margin-top: 6px; }
         .note { color: #0f766e; font-size: 12px; margin-top: 6px; }
+        .rule { font-size: 13px; font-weight: 600; margin-top: 6px; }
         .row { display: flex; gap: 8px; margin-top: 8px; }
         .section { margin-top: 16px; }
         .section summary {
@@ -519,18 +612,192 @@ class HgaProposalsCard extends HTMLElement {
     return entityIds;
   }
 
+  // True when a path cites a camera's activity, not just the camera
+  // (mirrors cites_camera_activity in sentinel/evidence_paths.py).
+  _citesCameraActivity(evidencePaths) {
+    if (!Array.isArray(evidencePaths)) {
+      return false;
+    }
+    const activityRe =
+      /^camera_activity\[(?:(?:(?:camera_)?entity_id(?:[ \t]*=|[ \t])|entity_ids contains )[ \t]*['"`]?(?:camera\.)?|[a-z_]+ for [ \t]*['"`]?camera\.)([a-z0-9_]+)['"`]?[ \t]*\]/;
+    return evidencePaths.some(
+      (path) =>
+        typeof path === "string" &&
+        activityRe.test(path.replace(/^[ \t'"`]+|[ \t'"`]+$/g, ""))
+    );
+  }
+
+  // Mirrors states_unknown_person in sentinel/evidence_paths.py (issue #1241).
+  _statesUnknownPerson(candidate, evidencePaths) {
+    const text = this._candidateSignalText(candidate);
+    if (
+      /\b(?:no|without(?: an?| any)?)[ _-]+(?:unknown|unrecognized|unidentified|indeterminate|strangers?)\b/.test(
+        text
+      )
+    ) {
+      return false;
+    }
+    return (
+      /\bstrangers?\b|\b(?:unknown|unrecognized|unidentified|indeterminate)[ _-]+(?:[a-z]+[ _-]+)?(?:persons?|people|faces?|occupants?|residents?)(?![a-z0-9_]|\.[a-z0-9_])/.test(
+        text
+      ) ||
+      (/\b(?:persons?|people|faces?|occupants?|residents?)(?![a-z0-9_]|\.[a-z0-9_])/.test(
+        text
+      ) &&
+        Array.isArray(evidencePaths) &&
+        evidencePaths.some(
+          (path) => typeof path === "string" && path.includes("recognized_people")
+        ))
+    );
+  }
+
+  // The cameras the evidence cites, first cited first, in any bracket form
+  // the model writes (mirrors camera_evidence_entity_ids in
+  // sentinel/evidence_paths.py). Nothing is inferred from the candidate ID.
+  _cameraEvidenceEntityIds(evidencePaths) {
+    if (!Array.isArray(evidencePaths)) {
+      return [];
+    }
+    const cameraIds = new Set();
+    const activityRe =
+      /^camera_activity\[(?:(?:(?:camera_)?entity_id(?:[ \t]*=|[ \t])|entity_ids contains )[ \t]*['"`]?(?:camera\.)?|[a-z_]+ for [ \t]*['"`]?camera\.)([a-z0-9_]+)['"`]?[ \t]*\]/;
+    const entityRe =
+      /^entities\[(?:entity_id=|entity_ids contains )?[ \t]*['"`]?camera\.([a-z0-9_]+)['"`]?[ \t]*\]/;
+    for (const path of evidencePaths) {
+      if (typeof path !== "string") {
+        continue;
+      }
+      // Spaces and tabs only, named outright: \s and trim() differ between
+      // JS and Python (U+FEFF, U+0085), and the two readers must agree.
+      const stripped = path.replace(/^[ \t'"`]+|[ \t'"`]+$/g, "");
+      const match = activityRe.exec(stripped) || entityRe.exec(stripped);
+      if (match) {
+        cameraIds.add(`camera.${match[1]}`);
+      }
+    }
+    return [...cameraIds];
+  }
+
+  // The text the normalizer reads, its fields in the same order (mirrors
+  // _candidate_text in sentinel/evidence_paths.py).
+  _candidateSignalText(candidate) {
+    return ["title", "summary", "pattern", "suggested_type"]
+      .map((field) =>
+        field === "pattern"
+          ? this._candidatePatternProse(candidate)
+          : String(candidate?.[field] ?? "")
+      )
+      .join(" ")
+      .toLowerCase();
+  }
+
+  // Mirrors candidate_pattern_prose in sentinel/evidence_paths.py: the
+  // pattern without the motion direction it states, which is a label and
+  // not prose (issue #1174). Lowercased first, as the label is read. The
+  // character before the label is kept, not looked behind at: Safari < 16.4
+  // has no lookbehind, and one in a literal stops the whole card loading.
+  _candidatePatternProse(candidate) {
+    return String(candidate?.pattern ?? "")
+      .toLowerCase()
+      .replace(
+        /(^|[^a-z0-9])(?:motion_absent_when|motion_detected_when)(?![a-z0-9])/g,
+        "$1 "
+      );
+  }
+
+  // Mirrors candidate_states_motion_absent in sentinel/evidence_paths.py:
+  // the direction a motion candidate states in its pattern field (issue
+  // #1174). It only ever adds a refusal.
+  _candidateStatesMotionAbsent(candidate) {
+    const pattern = candidate?.pattern;
+    return (
+      typeof pattern === "string" &&
+      /(?:^|[^a-z0-9])motion_absent_when(?![a-z0-9])/.test(pattern.toLowerCase())
+    );
+  }
+
+  // Mirrors candidate_inactivity_signal in sentinel/evidence_paths.py.
+  _candidateInactivitySignal(candidate) {
+    return (
+      this._candidateStatesMotionAbsent(candidate) ||
+      this._inactivitySignal(this._candidateSignalText(candidate))
+    );
+  }
+
+  // Mirrors candidate_attached_inactivity_signal.
+  _candidateAttachedInactivitySignal(candidate) {
+    return (
+      this._candidateStatesMotionAbsent(candidate) ||
+      this._attachedInactivitySignal(this._candidateSignalText(candidate))
+    );
+  }
+
+  // Mirrors _collapse_spaces: whitespace runs become one space.
+  _collapseSpaces(text) {
+    return text
+      .split(hgaGetInactivityPatterns().spaces)
+      .filter((part) => part !== "")
+      .join(" ");
+  }
+
+  // Mirrors attached_inactivity_signal in sentinel/evidence_paths.py.
+  _attachedInactivitySignal(text) {
+    const { duration, span, noActivity, attachedAbsence } =
+      hgaGetInactivityPatterns();
+    const collapsed = this._collapseSpaces(text);
+    return (
+      attachedAbsence.test(collapsed) ||
+      (noActivity.test(collapsed) &&
+        (duration.test(collapsed) || span.test(collapsed)))
+    );
+  }
+
+  // Mirrors inactivity_signal in sentinel/evidence_paths.py, whose comment
+  // explains the two parts.
+  _inactivitySignal(text) {
+    const { negatedMotion, duration } = hgaGetInactivityPatterns();
+    const collapsed = this._collapseSpaces(text);
+    return (
+      (negatedMotion.test(collapsed) && duration.test(collapsed)) ||
+      this._attachedInactivitySignal(collapsed)
+    );
+  }
+
   _inferRuleIdFromCandidate(candidate) {
     const text = [
       String(candidate?.suggested_type || ""),
       String(candidate?.title || ""),
       String(candidate?.summary || ""),
-      String(candidate?.pattern || ""),
+      this._candidatePatternProse(candidate),
     ]
       .join(" ")
       .toLowerCase();
     const evidencePaths = candidate?.evidence_paths || [];
     const canonicalPaths = this._canonicalEvidencePaths(candidate);
     const entityIds = this._extractEntityIds(evidencePaths);
+    // Binary sensors Home Assistant reports as motion, recorded on the
+    // candidate by the discovery engine: an ID in the home's language has
+    // no English name to match. Mirrors motion_class_entity_ids in
+    // sentinel/evidence_paths.py (issue #961).
+    const recordedClasses = candidate?.evidence_device_classes;
+    const allMotionClassIds = new Set(
+      recordedClasses && typeof recordedClasses === "object"
+        ? Object.keys(recordedClasses).filter(
+            (entityId) =>
+              entityId.startsWith("binary_sensor.") &&
+              recordedClasses[entityId] === "motion"
+          )
+        : []
+    );
+    // A motion sensor by class is the subject only when the text is about
+    // motion, by its prose or by its motion_absent_when label; mirrors
+    // usable_motion_class_entity_ids.
+    const motionClassIds =
+      text.includes("motion") ||
+      text.includes("vmd") ||
+      this._candidateStatesMotionAbsent(candidate)
+        ? allMotionClassIds
+        : new Set();
     // Word-bounded so "indoor"/"outdoor"/"doorbell" don't read as entries;
     // mirrors _ENTRY_TEXT_PATTERN in proposal_templates.py.
     const entryTextRe = /\b(?:doors?|windows?|entry|entries)\b/;
@@ -550,6 +817,27 @@ class HgaProposalsCard extends HTMLElement {
       "carbon",
       "safety",
     ];
+    // A motion sensor named after a door: binary_sensor or domainless only
+    // (mirrors _is_motion_sensor_id in proposal_templates.py, issue #1136).
+    const isMotionSensorId = (entityId) =>
+      (!entityId.includes(".") || entityId.startsWith("binary_sensor.")) &&
+      (entityId.includes("motion") || entityId.includes("vmd") ||
+        motionClassIds.has(entityId));
+    // A motion subject: anything motion-named except a cover, since Motion
+    // Blinds names covers cover.motionblinds_* (mirrors
+    // _is_motion_subject_id, issue #1176 review).
+    const isMotionSubjectId = (entityId) =>
+      !entityId.startsWith("cover.") &&
+      (entityId.includes("motion") || entityId.includes("vmd") ||
+        motionClassIds.has(entityId));
+    const hasMotionNamedEntry = entityIds.some(
+      (entityId) => isMotionSensorId(entityId) &&
+        ["window", "door", "entry"].some((token) => entityId.includes(token))
+    );
+    const hasLockOrAlarm = entityIds.some(
+      (entityId) => entityId.startsWith("lock.") ||
+        entityId.startsWith("alarm_control_panel.")
+    );
     let entryIds = entityIds.filter(
       (entityId) =>
         // Domain restriction mirrors _find_entry_entity_ids server-side
@@ -565,24 +853,57 @@ class HgaProposalsCard extends HTMLElement {
         // Motion-named IDs with an entry substring (outdoor_motion,
         // doorbell_motion) are motion sensors, not entries — mirrors the
         // server's non_motion_entry_ids guard (issue #516).
-        !(entityId.includes("motion") || entityId.includes("vmd"))
+        !isMotionSensorId(entityId)
     );
     let entryIdsFromText = false;
-    if (entryIds.length === 0 && entryTextRe.test(text)) {
+    if (entryIds.length === 0 && !hasLockOrAlarm && !hasMotionNamedEntry &&
+        entryTextRe.test(text)) {
       // Locale-named entity IDs (e.g. Czech "okno") carry no English entry
       // token — when the candidate text names an entry, promote unclassified
       // binary_sensor/cover IDs (mirrors proposal_templates.py, issue #504).
       entryIds = entityIds.filter(
         (entityId) =>
           (entityId.startsWith("binary_sensor.") || entityId.startsWith("cover.")) &&
-          !nonEntryIdTokens.some((token) => entityId.includes(token))
+          !nonEntryIdTokens.some((token) => entityId.includes(token)) &&
+          // Whatever the text says: mirrors the server's text fallback.
+          !allMotionClassIds.has(entityId)
       );
       entryIdsFromText = entryIds.length > 0;
     }
+    // Motion sensors named in the candidate. Evidence-path IDs first; when
+    // no MOTION-named evidence ID resolves (index-based paths like
+    // entities[31].state carry no entity ID, issue #518), fall back to
+    // prose IDs — the per-class gate mirrors `if not motion_ids:` in
+    // proposal_templates.py, so a candidate with resolvable non-motion
+    // evidence (person.*) plus an index-based motion path still predicts
+    // the motion route the server takes (issue #518 review).
+    const evidenceMotionIds = entityIds.filter(isMotionSubjectId);
+    let motionSensorIds = evidenceMotionIds;
+    if (evidenceMotionIds.length === 0) {
+      // Capture-group form instead of a lookbehind: a lookbehind regex
+      // literal is an early SyntaxError on WebKit < 16.4 and would stop
+      // the whole card script from parsing (issue #518 red-team review).
+      // Mirrors _find_text_motion_entity_ids (binary_sensor-only).
+      motionSensorIds = [];
+      const proseIdRe = /(?:^|[^a-z0-9_.])(binary_sensor\.[a-z0-9_]+)/g;
+      let proseMatch;
+      while ((proseMatch = proseIdRe.exec(text)) !== null) {
+        const proseId = proseMatch[1];
+        if (isMotionSubjectId(proseId)) {
+          motionSensorIds.push(proseId);
+        }
+      }
+    }
+    // Mirrors the normalizer's early inactivity refusal (issue #1166 review):
+    // a proposal that ties a lack of motion to a motion sensor previews no
+    // rule, whatever else it cites, unless it is about availability,
+    // staleness or a low battery (inactivity_route_exempt and
+    // _low_battery_route_applies in proposal_templates.py).
+    const inactive = this._candidateInactivitySignal(candidate);
+    const { hasLowBatterySignal } = this._lowBatteryContext(candidate, text);
     // Low-battery context (issue #522) — computed before the entry legs so
     // the lock-battery precedence check below can mirror the normalizer,
     // whose lock-battery branch precedes the open-entry branches.
-    const { hasLowBatterySignal } = this._lowBatteryContext(candidate, text);
     let batterySensorIds = entityIds.filter(
       (entityId) =>
         entityId.startsWith("sensor.") && entityId.includes("battery")
@@ -629,6 +950,28 @@ class HgaProposalsCard extends HTMLElement {
       if (fallback.length === 1) {
         batterySensorIds = fallback;
       }
+    }
+    const lowBatteryRoute = batterySensorIds.length > 0 &&
+      (hasLowBatterySignal ||
+        ["battery", "low", "below"].some((term) => text.includes(term)));
+    const exemptRoute =
+      lowBatteryRoute ||
+      [
+        "unavailable",
+        "offline",
+        "unreachable",
+        "stale",
+        "not updated",
+        "last seen",
+        "last updated",
+      ].some((term) => text.includes(term));
+    const citesDoorLockOrAlarm = entryIds.length > 0 || hasLockOrAlarm;
+    if (
+      motionSensorIds.length > 0 &&
+      this._candidateAttachedInactivitySignal(candidate) &&
+      (citesDoorLockOrAlarm || !exemptRoute)
+    ) {
+      return null;
     }
     // Lock-battery precedence: the normalizer routes lock + low-battery
     // candidates to low_battery_sensors (or refuses them) BEFORE any
@@ -688,10 +1031,40 @@ class HgaProposalsCard extends HTMLElement {
       }
     }
 
+    const hasUnknownPerson =
+      ["unknown", "unrecognized", "stranger", "unidentified", "indeterminate"].some(
+        (term) => text.includes(term)
+      ) &&
+      ["person", "people", "face", "occupant", "resident"].some((term) =>
+        text.includes(term)
+      );
+    const cameraIds = this._cameraEvidenceEntityIds(evidencePaths);
+    const cameraId = cameraIds[0];
+    // The normalizer makes an unknown-person rule, or, without a presence
+    // condition, refuses one that cites motion or gives an alarm state (issue
+    // #1241). Both come before its battery branch.
+    const unknownPersonRoute =
+      hasUnknownPerson &&
+      (isAway || isHome
+        ? Boolean(cameraId) || text.includes("cam")
+        : Boolean(cameraId) &&
+          this._statesUnknownPerson(candidate, evidencePaths) &&
+          ((motionSensorIds.length > 0 && !inactive) ||
+            (entityIds.some((entityId) =>
+              entityId.startsWith("alarm_control_panel.")
+            ) &&
+              ["armed_home", "armed_away", "armed_night", "disarmed"].some(
+                (term) => text.includes(term)
+              ))));
+
     // Non-lock low-battery candidates (issue #522): the lock-precedence
     // check above handled lock evidence; here the conjunctive signal plus a
     // battery sensor routes ahead of the unlocked-lock text leg.
-    if (hasLowBatterySignal && batterySensorIds.length > 0) {
+    if (
+      hasLowBatterySignal &&
+      batterySensorIds.length > 0 &&
+      !unknownPersonRoute
+    ) {
       return this._sanitizeRuleName(candidate?.candidate_id) || "low_battery_sensors";
     }
 
@@ -711,32 +1084,6 @@ class HgaProposalsCard extends HTMLElement {
       }
     }
 
-    // Motion sensors named in the candidate. Evidence-path IDs first; when
-    // no MOTION-named evidence ID resolves (index-based paths like
-    // entities[31].state carry no entity ID, issue #518), fall back to
-    // prose IDs — the per-class gate mirrors `if not motion_ids:` in
-    // proposal_templates.py, so a candidate with resolvable non-motion
-    // evidence (person.*) plus an index-based motion path still predicts
-    // the motion route the server takes (issue #518 review).
-    const evidenceMotionIds = entityIds.filter(
-      (entityId) => entityId.includes("motion") || entityId.includes("vmd")
-    );
-    let motionSensorIds = evidenceMotionIds;
-    if (evidenceMotionIds.length === 0) {
-      // Capture-group form instead of a lookbehind: a lookbehind regex
-      // literal is an early SyntaxError on WebKit < 16.4 and would stop
-      // the whole card script from parsing (issue #518 red-team review).
-      // Mirrors _find_text_motion_entity_ids (binary_sensor-only).
-      motionSensorIds = [];
-      const proseIdRe = /(?:^|[^a-z0-9_.])(binary_sensor\.[a-z0-9_]+)/g;
-      let proseMatch;
-      while ((proseMatch = proseIdRe.exec(text)) !== null) {
-        const proseId = proseMatch[1];
-        if (proseId.includes("motion") || proseId.includes("vmd")) {
-          motionSensorIds.push(proseId);
-        }
-      }
-    }
     const awayMotionIds = motionSensorIds.filter((entityId) =>
       entityId.startsWith("binary_sensor.")
     );
@@ -747,6 +1094,7 @@ class HgaProposalsCard extends HTMLElement {
     // (issue #518 Codex adversarial review).
     const motionGuardsPass =
       (text.includes("motion") || text.includes("vmd")) &&
+      !inactive &&
       awayMotionIds.length > 0 &&
       !/\b(?:alarms?|(?:dis)?armed)\b/.test(text) &&
       !text.includes("unavailable") &&
@@ -780,43 +1128,32 @@ class HgaProposalsCard extends HTMLElement {
     // wins for night-worded candidates, mirroring the normalizer's branch
     // order. Unknown-person and camera-evidence candidates keep their
     // camera-template routing (server-side day-branch guards).
-    const hasUnknownPerson =
-      ["unknown", "unrecognized", "stranger", "unidentified", "indeterminate"].some(
-        (term) => text.includes(term)
-      ) &&
-      ["person", "people", "face", "occupant", "resident"].some((term) =>
-        text.includes(term)
-      );
-    const hasCameraEvidence =
-      entityIds.some((entityId) => entityId.startsWith("camera.")) ||
-      (Array.isArray(evidencePaths) &&
-        evidencePaths.some(
-          (path) =>
-            typeof path === "string" && path.startsWith("camera_activity[")
-        ));
-    if (isAway && motionGuardsPass && !hasUnknownPerson && !hasCameraEvidence) {
+    // Only a camera_activity[...] path takes the candidate to the camera
+    // rule; one that just names a camera entity keeps the plain motion rule
+    // (mirrors cites_camera_activity in sentinel/evidence_paths.py).
+    const citesCameraActivity = this._citesCameraActivity(evidencePaths);
+    if (isAway && motionGuardsPass && !hasUnknownPerson && !citesCameraActivity) {
       return "motion_detected_while_away";
     }
 
-    if (text.includes("motion") || text.includes("camera")) {
-      const cameraPath = (Array.isArray(evidencePaths) ? evidencePaths : []).find(
-        (path) =>
-          typeof path === "string" &&
-          (path.startsWith("camera_activity[camera_entity_id=") ||
-            path.startsWith("camera_activity[entity_id="))
-      );
-      if (!cameraPath) {
+    // An unknown-person candidate with a presence condition normalizes to an
+    // unknown-person camera rule, whose ID is not inferred here. It must not
+    // be taken for the motion rule below and hidden behind one (issue #1220
+    // review).
+    if (unknownPersonRoute) {
+      return null;
+    }
+    // The normalizer's camera branch needs a motion sensor (issue #1176
+    // review); without one the candidate goes on to the later legs.
+    if (
+      motionSensorIds.length > 0 &&
+      !inactive &&
+      (text.includes("motion") || text.includes("camera"))
+    ) {
+      // One camera to a rule: the normalizer refuses several (issue #1241).
+      if (cameraIds.length !== 1) {
         return null;
       }
-      const cameraMarker = cameraPath.includes("camera_entity_id=")
-        ? "camera_activity[camera_entity_id="
-        : "camera_activity[entity_id=";
-      const rest = cameraPath.slice(cameraMarker.length);
-      const end = rest.indexOf("]");
-      if (end === -1) {
-        return null;
-      }
-      const cameraId = rest.slice(0, end);
       return `motion_without_camera_${cameraId.replaceAll(".", "_")}`;
     }
 
@@ -991,7 +1328,7 @@ class HgaProposalsCard extends HTMLElement {
     const text = [
       String(candidate?.title || ""),
       String(candidate?.summary || ""),
-      String(candidate?.pattern || ""),
+      this._candidatePatternProse(candidate),
       String(candidate?.suggested_type || ""),
     ]
       .join(" ")
@@ -1372,6 +1709,7 @@ class HgaProposalsCard extends HTMLElement {
           <div class="meta">${this._t("candidate_id")}: ${this._esc(rec.candidate_id)}</div>
           <div class="meta">${this._t("rule_id")}: ${this._esc(rec.rule_id || "-")}</div>
           <div class="meta">${this._t("covered_rule")}: ${this._esc(rec.covered_rule_id || "-")}</div>
+          ${this._thresholdRuleLine(rec.threshold_rule)}
           ${
             isUnsupported
               ? `<div class="warn">${this._t("unsupported_warn")}</div>`
@@ -1605,6 +1943,46 @@ class HgaProposalsCard extends HTMLElement {
       text = text.replaceAll(`{${name}}`, () => String(value));
     }
     return text;
+  }
+
+  // What a threshold rule will check (#1157): the server reads the number and
+  // the side from the proposal's prose, so the user sees them before approving.
+  // Returns trusted markup; every value in it is escaped.
+  _thresholdRuleLine(reading) {
+    if (!reading || typeof reading !== "object") {
+      return "";
+    }
+    // Number(null) is 0: a missing threshold must not read as "above 0".
+    if (typeof reading.threshold !== "number") {
+      return "";
+    }
+    const threshold = reading.threshold;
+    if (!Number.isFinite(threshold)) {
+      return "";
+    }
+    const entityId = String(reading.sensor_entity_id || "");
+    const sensor = reading.sensor_name
+      ? `${reading.sensor_name} (${entityId})`
+      : entityId;
+    const unit = typeof reading.unit === "string" && reading.unit ? ` ${reading.unit}` : "";
+    const key =
+      reading.side === "below" ? "threshold_rule_below" : "threshold_rule_above";
+    const parts = [
+      this._t(key, {
+        sensor: this._esc(sensor),
+        value: this._esc(`${threshold}${unit}`),
+      }),
+    ];
+    if (reading.require_night) {
+      parts.push(this._t("threshold_only_night"));
+    }
+    if (reading.require_away) {
+      parts.push(this._t("threshold_only_away"));
+    }
+    if (reading.require_home) {
+      parts.push(this._t("threshold_only_home"));
+    }
+    return `<div class="rule">${parts.join(", ")}</div>`;
   }
 
   // Known status codes are translated; anything else is shown verbatim.

@@ -46,6 +46,7 @@ from custom_components.home_generative_agent.const import (
     CONF_NOTIFY_SERVICE,
     CONF_SPEAKER_SENSORS,
     CONF_TOOL_EXCLUSIONS,
+    CONF_VOXPRINT_WAIT,
     NO_REPLY_APOLOGY,
     SPEAKER_NAME_MAX_CHARS,
     TOOL_SUBSET_PROMPT,
@@ -675,6 +676,59 @@ async def test_tool_index_delta_hashes_skip_a_build_adopted_meanwhile(
 
     assert (rd.embedding_fingerprint is before) is not adopted
     assert rd.tool_content_hashes == ({} if adopted else {"key": "hash"})
+
+
+@pytest.mark.asyncio
+async def test_tool_index_delta_past_its_budget_warns_without_a_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A model still loading at the budget is retried next turn, and said so."""
+    rd = MagicMock()
+    rd.tool_content_hashes = {}
+
+    async def _still_loading(_tasks: Any) -> None:
+        await asyncio.sleep(3600)
+
+    with (
+        patch(f"{_CONV}.gather_store_puts_in_chunks", new=_still_loading),
+        patch(f"{_CONV}._TOOL_INDEX_DELTA_TIMEOUT_S", 0.01),
+        patch(f"{_CONV}.async_dispatcher_send"),
+        caplog.at_level(logging.DEBUG, logger=_CONV),
+    ):
+        await HGAConversationEntity._async_write_tool_index_delta(
+            MagicMock(), rd, [AsyncMock()], {"key": "hash"}
+        )
+
+    assert rd.tool_content_hashes == {}
+    (record,) = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is None
+    assert "retrying next turn" in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_tool_index_delta_timeout_of_another_kind_keeps_its_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only the budget's own timeout is expected; a store's is a failure."""
+    rd = MagicMock()
+    rd.tool_content_hashes = {}
+
+    with (
+        patch(
+            f"{_CONV}.gather_store_puts_in_chunks",
+            new=AsyncMock(side_effect=TimeoutError("socket timed out")),
+        ),
+        patch(f"{_CONV}.async_dispatcher_send"),
+        caplog.at_level(logging.DEBUG, logger=_CONV),
+    ):
+        await HGAConversationEntity._async_write_tool_index_delta(
+            MagicMock(), rd, [AsyncMock()], {"key": "hash"}
+        )
+
+    (record,) = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert record.levelno == logging.ERROR
+    assert record.exc_info is not None
 
 
 @pytest.mark.asyncio
@@ -2219,9 +2273,6 @@ def _patch_runner_deps() -> list[Any]:
     """Patch what the runner touches that the stubbed venv cannot provide."""
     module = "custom_components.home_generative_agent.conversation"
     return [
-        patch(
-            f"{module}._fix_entity_ids_in_text", side_effect=lambda text, _hass: text
-        ),
         patch(f"{module}.trace.async_conversation_trace_append"),
         patch(f"{module}.conversation.AssistantContent", _FakeAssistantContent),
         patch(f"{module}.conversation.ToolResultContent", _FakeToolResultContent),
@@ -2581,6 +2632,55 @@ def _speaker_entity(
     return entity
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        (True, "voxprint", "listening", ("h202", None), "h202", True),
+        (True, "voxprint", "listening", ("unknown", "too_short"), None, True),
+        (True, "voxprint", "listening", ("unknown", "listening"), None, True),
+        (True, "voxprint", "listening", None, None, True),
+        (False, "voxprint", "listening", None, None, False),
+        (True, "template", "listening", None, None, False),
+        (True, "voxprint", "too_short", None, None, False),
+    ],
+)
+async def test_speaker_optional_voxprint_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[bool, str, str, tuple[str, str | None] | None, str | None, bool],
+) -> None:
+    """Only wait for a pending result from a selected Voxprint sensor."""
+    enabled, platform, initial_error, result, expected_name, waits = case
+    entity = _speaker_entity(monkeypatch, "unknown")
+    entity.entry.runtime_data.options[CONF_VOXPRINT_WAIT] = enabled
+    initial = types.SimpleNamespace(
+        state="unknown", attributes={"error": initial_error}
+    )
+    entity.hass.states.get.side_effect = None
+    entity.hass.states.get.return_value = initial
+    registry = MagicMock()
+    registry.async_get.return_value = types.SimpleNamespace(
+        device_id="device", platform=platform
+    )
+    monkeypatch.setattr(f"{_CONV}.er.async_get", MagicMock(return_value=registry))
+    unsubscribe = MagicMock()
+
+    def subscribe(_hass: Any, _ids: list[str], callback: Any) -> Any:
+        if result is not None:
+            value, error = result
+            state = types.SimpleNamespace(state=value, attributes={"error": error})
+            event = types.SimpleNamespace(
+                data={"old_state": initial, "new_state": state}
+            )
+            asyncio.get_running_loop().call_soon(callback, event)
+        return unsubscribe
+
+    listener = MagicMock(side_effect=subscribe)
+    monkeypatch.setattr(f"{_CONV}.async_track_state_change_event", listener)
+
+    assert await entity._async_speaker("device") == Speaker(name=expected_name)
+    assert listener.call_count == unsubscribe.call_count == int(waits)
+
+
 async def test_speaker_prompt_names_the_recognized_voice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2704,12 +2804,17 @@ def test_render_system_prompt_says_the_tools_are_a_subset(
         MagicMock(), None, llm_api, has_tools=True
     )
     assert TOOL_SUBSET_PROMPT.strip() in stable
-    assert "Never say you\nhave no access to device history." in stable
+    assert "Never say you have no access to device history." in stable
     # Scoped to a missing tool: tool errors stay under the retry rule.
     assert (
-        "It does\nnot apply when a tool you called returned an error or no data."
+        "The rule does not apply when a tool you\ncalled returned an error or no data."
         in stable
     )
+    # A fitting tool with a missing detail is called, not reported missing
+    # (#1120).
+    assert "call the tool anyway" in stable
+    assert "When the user names no period, call it without the times" in stable
+    assert "for what cameras saw, use the camera\ntools" in stable
     assert stable.index("small subset picked") < stable.index("Always call tools again")
 
     stable, _ = _render_entity({})._async_render_system_prompt(
@@ -3820,6 +3925,7 @@ def _schema_first_turn(
             ended_pin_prompts={},
             model_deployments={},
             chat_model=types.SimpleNamespace(bind_tools=MagicMock()),
+            chat_has_provider=True,
             chat_model_options={},
             vision_model=None,
             summarization_model=None,

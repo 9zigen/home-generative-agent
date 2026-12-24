@@ -99,8 +99,22 @@ RECOMMENDED_CRITICAL_ACTIONS: list[dict[str, str]] = [
     {"domain": "cover", "service": "set_cover_position", "entity_match": "door"},
     {"domain": "cover", "service": "set_cover_position", "entity_match": "gate"},
     {"domain": "cover", "service": "set_cover_position", "entity_match": "garage"},
+    # Tilting a garage door's panels, or stopping it mid-travel while it
+    # closes, leaves it partly open (#1055).
+    {"domain": "cover", "service": "open_cover_tilt", "entity_match": "garage"},
+    {"domain": "cover", "service": "stop_cover", "entity_match": "garage"},
     {"domain": "garage_door", "service": "open"},
     {"domain": "garage_door", "service": "toggle"},
+    # Disarming an alarm panel anyone can disarm without its code: one that
+    # takes no code, or has a default code set (#1055). A panel that asks for
+    # its own code keeps using it. `rule_entities.expand_critical_rules`
+    # turns this into one rule per such panel; without Home Assistant at hand
+    # it holds every disarm.
+    {
+        "domain": "alarm_control_panel",
+        "service": "alarm_disarm",
+        "panel_without_code": "true",
+    },
 ]
 CRITICAL_PIN_MIN_LEN = 4
 CRITICAL_PIN_MAX_LEN = 10
@@ -201,6 +215,7 @@ RECOMMENDED_VOICE_ACK_TIMING = VOICE_ACK_TIMING_TURN_START
 # Sensors that name the voice a satellite recognized. Each applies to requests
 # from the device it belongs to. Empty means speaker recognition is off.
 CONF_SPEAKER_SENSORS = "speaker_sensors"
+CONF_VOXPRINT_WAIT = "voxprint_wait"
 # How many long-term memories one person may keep. 0 means unlimited.
 CONF_MEMORY_MAX_PER_PERSON = "memory_max_per_person"
 RECOMMENDED_MEMORY_MAX_PER_PERSON = 0
@@ -304,9 +319,14 @@ CONF_SENTINEL_AUTO_EXECUTE_MAX_ACTIONS_PER_HOUR = (
     "sentinel_auto_execute_max_actions_per_hour"
 )
 RECOMMENDED_SENTINEL_AUTO_EXECUTE_MAX_ACTIONS_PER_HOUR: int = 5
+# The most the settings form lets the hourly limit be.
+SENTINEL_AUTO_EXECUTE_MAX_ACTIONS_PER_HOUR_LIMIT: int = 60
 
 CONF_SENTINEL_AUTO_EXECUTE_ALLOWED_SERVICES = "sentinel_auto_execute_allowed_services"
 RECOMMENDED_SENTINEL_AUTO_EXECUTE_ALLOWED_SERVICES: list[str] = []
+# Every service a built-in rule's action calls: what the settings form offers
+# for the allowlist. A rule that builds a new action adds its service here.
+SENTINEL_AUTO_EXECUTE_SERVICES: tuple[str, ...] = ("switch.turn_off",)
 
 CONF_SENTINEL_EXECUTION_IDEMPOTENCY_WINDOW_MINUTES = (
     "sentinel_execution_idempotency_window_minutes"
@@ -353,6 +373,14 @@ CONF_SENTINEL_APPLIANCE_DURATION_MIN = "sentinel_appliance_duration_min"
 RECOMMENDED_SENTINEL_APPLIANCE_POWER_THRESHOLD_W: float = 100.0
 RECOMMENDED_SENTINEL_APPLIANCE_DURATION_MIN: int = 60
 
+# Plugs the plug_on_while_away rule watches: switch entities the user picked.
+# Nothing off this list is reported, or ever acted on (#789).
+CONF_SENTINEL_AWAY_PLUGS = "sentinel_away_plugs"
+RECOMMENDED_SENTINEL_AWAY_PLUGS: list[str] = []
+# How long everyone must have been away before a listed plug is reported.
+CONF_SENTINEL_AWAY_PLUG_DELAY_MIN = "sentinel_away_plug_delay_min"
+RECOMMENDED_SENTINEL_AWAY_PLUG_DELAY_MIN: int = 10
+
 # ---- Sentinel LLM triage (Issue #262) ----
 CONF_SENTINEL_TRIAGE_ENABLED = "sentinel_triage_enabled"
 CONF_SENTINEL_TRIAGE_TIMEOUT_SECONDS = "sentinel_triage_timeout_seconds"
@@ -365,6 +393,12 @@ RECOMMENDED_SENTINEL_TRIAGE_MAX_PER_RUN: int = 5
 # Pause between two triage calls of one run, so a chat turn arriving between
 # them starts without cancelling anything (#866).
 SENTINEL_TRIAGE_CALL_GAP_S: float = 1.0
+# A low-battery finding whose lowest reading is at or below this level (%)
+# skips triage, so a model cannot suppress a nearly empty battery (#1085).
+SENTINEL_TRIAGE_BATTERY_FLOOR_PCT: float = 10.0
+# Template id of an approved low-battery rule; its findings are typed by the
+# rule's own id and carry this in evidence["template_id"].
+LOW_BATTERY_SENSORS_TEMPLATE = "low_battery_sensors"
 
 # ---- Sentinel baseline storage (Issue #265) ----
 CONF_SENTINEL_BASELINE_ENABLED = "sentinel_baseline_enabled"
@@ -501,6 +535,11 @@ FEATURE_CATEGORY_MAP: dict[str, str] = {
 }
 
 # ---- Feature model config (per-feature subentry) ----
+# Deployment of the feature's assigned Model Provider ("edge" or "cloud"),
+# written by setup while the provider exists. It is all that is left to say
+# a deleted provider was local, so the feature is not moved to a cloud one
+# on its own (#1216).
+CONF_FEATURE_PROVIDER_DEPLOYMENT = "model_provider_deployment"
 CONF_FEATURE_MODEL = "model"
 CONF_FEATURE_MODEL_NAME = "model_name"
 CONF_FEATURE_MODEL_TEMPERATURE = "temperature"
@@ -552,6 +591,18 @@ CONF_GEMINI_API_KEY = "gemini_api_key"
 # which predates Gemini 3); an explicit user-set value is honored.
 GEMINI_3_RECOMMENDED_TEMPERATURE = 1.0
 
+# Deprecated Gemini IDs whose endpoint Google keeps open but answers with
+# another model (https://ai.google.dev/gemini-api/docs/deprecations, checked
+# 2026-12-01; the 2.5 routes start 2026-12-01). They are no longer offered, but
+# a feature saved with one still runs, so sampling follows the served model:
+# a routed 2.5 name is a Gemini 3 model and gets Gemini 3's temperature.
+GEMINI_AUTO_ROUTED_MODELS: dict[str, str] = {
+    "gemini-2.5-pro": "gemini-3.8-flash",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-3.7-flash": "gemini-3.8-flash",
+    "gemini-3.5-flash": "gemini-3.6-flash",
+}
+
 # --- Anthropic API key ---
 CONF_ANTHROPIC_API_KEY = "anthropic_api_key"
 
@@ -597,13 +648,21 @@ STT_REQUEST_FORMAT_MULTIPART = "multipart"
 STT_REQUEST_FORMAT_JSON = "json_base64"
 STT_REQUEST_FORMATS = (STT_REQUEST_FORMAT_MULTIPART, STT_REQUEST_FORMAT_JSON)
 
+# OpenAI shuts every model but gpt-transcribe down on 2027-02-26, and the
+# translations endpoint with them. The old ones stay offered until then; around
+# that date a provider that still saves one is moved to gpt-transcribe (stt.py).
 STT_MODEL_OPENAI_SUPPORTED = Literal[
-    "whisper-1",
-    "gpt-4o-transcribe",
+    "gpt-transcribe",
     "gpt-4o-mini-transcribe",
+    "gpt-4o-transcribe",
+    "whisper-1",
 ]
-RECOMMENDED_OPENAI_STT_MODEL: STT_MODEL_OPENAI_SUPPORTED = "gpt-4o-mini-transcribe"
+RECOMMENDED_OPENAI_STT_MODEL: STT_MODEL_OPENAI_SUPPORTED = "gpt-transcribe"
+# The only OpenAI model with a translations endpoint and the timed formats.
+OPENAI_WHISPER_STT_MODEL: STT_MODEL_OPENAI_SUPPORTED = "whisper-1"
 STT_RESPONSE_FORMATS = ("text", "json", "verbose_json", "srt", "vtt")
+# What OpenAI's other models accept; the rest is a 400 (checked 2026-12-11).
+OPENAI_STT_PLAIN_RESPONSE_FORMATS = frozenset({"text", "json"})
 
 # Local (OpenAI-compatible) STT provider, e.g. Speaches serving faster-whisper.
 # Speaches model ID; the flow accepts any custom value, this is only a default.
@@ -619,8 +678,39 @@ CONF_TTS_VOICE = "voice"
 CONF_TTS_SPEED = "speed"
 CONF_TTS_INSTRUCTIONS = "instructions"
 
-TTS_MODEL_OPENAI_SUPPORTED = Literal["gpt-4o-mini-tts", "tts-1", "tts-1-hd"]
-RECOMMENDED_OPENAI_TTS_MODEL: TTS_MODEL_OPENAI_SUPPORTED = "gpt-4o-mini-tts"
+# OpenAI shuts the three speech-endpoint models down on 2027-01-06. Their
+# replacement speaks only through the Realtime API (core/realtime_tts.py). The
+# old ones stay offered until then; from that date a provider that still saves
+# one is spoken by the Realtime model instead (tts.py).
+TTS_MODEL_OPENAI_SUPPORTED = Literal[
+    "gpt-realtime-2.1-mini", "gpt-4o-mini-tts", "tts-1", "tts-1-hd"
+]
+OPENAI_REALTIME_TTS_MODEL: TTS_MODEL_OPENAI_SUPPORTED = "gpt-realtime-2.1-mini"
+RECOMMENDED_OPENAI_TTS_MODEL: TTS_MODEL_OPENAI_SUPPORTED = OPENAI_REALTIME_TTS_MODEL
+# A model name with this prefix is spoken through the Realtime API.
+OPENAI_REALTIME_TTS_MODEL_PREFIX = "gpt-realtime"
+# The voices the Realtime API has. Fable, Nova and Onyx exist only on the
+# speech endpoint; a saved one is spoken in OPENAI_REALTIME_TTS_FALLBACK_VOICE.
+OPENAI_REALTIME_TTS_VOICES = frozenset(
+    {
+        "alloy",
+        "ash",
+        "ballad",
+        "cedar",
+        "coral",
+        "echo",
+        "marin",
+        "sage",
+        "shimmer",
+        "verse",
+    }
+)
+OPENAI_REALTIME_TTS_FALLBACK_VOICE = "marin"
+# OpenAI's custom voices are ids like "voice_1234"; both APIs take them.
+OPENAI_CUSTOM_VOICE_PREFIX = "voice_"
+# The Realtime API's output speed range; the form allows TTS_SPEED_MAX for
+# other models, and a faster saved speed is clamped to this.
+OPENAI_REALTIME_TTS_SPEED_MAX = 1.5
 # Only the gpt-4o-mini-tts family accepts the `instructions` parameter; the API
 # rejects it for tts-1 / tts-1-hd, so the runtime gates on this prefix.
 TTS_INSTRUCTIONS_MODEL_PREFIX = "gpt-4o-mini-tts"
@@ -640,7 +730,7 @@ OPENAI_TTS_VOICES = (
     "Shimmer",
     "Verse",
 )
-RECOMMENDED_OPENAI_TTS_VOICE = "alloy"
+RECOMMENDED_OPENAI_TTS_VOICE = OPENAI_REALTIME_TTS_FALLBACK_VOICE
 # Local (OpenAI-compatible) TTS provider, e.g. Speaches serving Kokoro.
 RECOMMENDED_LOCAL_TTS_MODEL = "speaches-ai/Kokoro-82M-v1.0-ONNX"
 RECOMMENDED_LOCAL_TTS_VOICE = "af_heart"
@@ -662,31 +752,40 @@ TTS_STREAM_RESPONSE_FORMAT = "wav"
 # ---------------- Chat model ----------------
 CHAT_MODEL_TOP_P = 1.0
 # *SUPPORTED are used as defaults and fallbacks for Ollama in the UI.
-CHAT_MODEL_OLLAMA_SUPPORTED = Literal["gpt-oss", "qwen2.5:32b", "qwen3:32b", "qwen3:8b"]
+CHAT_MODEL_OLLAMA_SUPPORTED = Literal[
+    "qwen3.8", "gpt-oss", "qwen2.5:32b", "qwen3:32b", "qwen3:8b"
+]
 # GPT-6 models run on the Responses API (core/utils.openai_uses_responses_api).
+# OpenAI shut down o4-mini and gpt-4.1-nano on 2026-10-23 and shuts down the
+# GPT-5 family on 2026-12-11 and gpt-4o / gpt-4.1 on 2027-01-14, so none of
+# them are offered. The model field takes custom values, so a saved one still
+# loads until OpenAI rejects it (core/retired_model_guard.py raises a repair).
 CHAT_MODEL_OPENAI_SUPPORTED = Literal[
-    "gpt-5",
-    "gpt-5-mini",
-    "gpt-5-nano",
-    "gpt-6-astra",
-    "gpt-6.1-sol",
     "gpt-6.1-terra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6.1-sol",
+    "gpt-6-astra",
     "gpt-6-luna",
-    "gpt-4o",
-    "gpt-4.1",
-    "o4-mini",
 ]
 CHAT_MODEL_GEMINI_SUPPORTED = Literal[
-    "gemini-3.7-flash",
-    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
 ]
+# Claude 5 models think by default; only Haiku 5.5 can turn it off (#1109,
+# core/anthropic_client.py). The 4.x models stay offered while Anthropic serves
+# them.
 CHAT_MODEL_ANTHROPIC_SUPPORTED = Literal[
-    "claude-opus-4-7", "claude-sonnet-4-6", "claude-haiku-4-5-20251001"
+    "claude-sonnet-5-6",
+    "claude-opus-5-6",
+    "claude-fable-5-2",
+    "claude-haiku-5-5",
+    "claude-opus-4-7",
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5-20251001",
 ]
 
 CONF_CHAT_MODEL_PROVIDER = "chat_model_provider"
@@ -694,7 +793,7 @@ PROVIDERS = Literal["openai", "openai_compatible", "ollama", "gemini", "anthropi
 RECOMMENDED_CHAT_MODEL_PROVIDER: PROVIDERS = "ollama"
 
 CONF_OLLAMA_CHAT_MODEL = "ollama_chat_model"
-RECOMMENDED_OLLAMA_CHAT_MODEL: CHAT_MODEL_OLLAMA_SUPPORTED = "gpt-oss"
+RECOMMENDED_OLLAMA_CHAT_MODEL: CHAT_MODEL_OLLAMA_SUPPORTED = "qwen3.8"
 CONF_OLLAMA_CHAT_KEEPALIVE = "ollama_chat_keepalive"
 RECOMMENDED_OLLAMA_CHAT_KEEPALIVE: KeepAliveSeconds = 300
 CONF_OLLAMA_CHAT_CONTEXT_SIZE = "ollama_chat_context_size"
@@ -708,7 +807,7 @@ CHAT_MODEL_MAX_TOKENS = None
 CHAT_MODEL_REPEAT_PENALTY = 1.05  # Ollama only
 
 CONF_OPENAI_CHAT_MODEL = "openai_chat_model"
-RECOMMENDED_OPENAI_CHAT_MODEL: CHAT_MODEL_OPENAI_SUPPORTED = "gpt-5"
+RECOMMENDED_OPENAI_CHAT_MODEL: CHAT_MODEL_OPENAI_SUPPORTED = "gpt-6.1-terra"
 
 CONF_OPENAI_COMPATIBLE_CHAT_MODEL = "openai_compatible_chat_model"
 RECOMMENDED_OPENAI_COMPATIBLE_CHAT_MODEL = "gpt-4o"
@@ -742,28 +841,29 @@ RECOMMENDED_MAX_MESSAGES_IN_CONTEXT = 60
 
 # ---------------- VLM (vision) ----------------
 VLM_TOP_P = 1.0
-VLM_OLLAMA_SUPPORTED = Literal["qwen2.5vl:7b", "qwen3-vl:8b", "gemma3:4b"]
-VLM_OPENAI_SUPPORTED = Literal[
-    "gpt-5-nano", "gpt-6.1-terra", "gpt-6-luna", "gpt-4.1", "gpt-4.1-nano"
-]
+VLM_OLLAMA_SUPPORTED = Literal["qwen3.5:9b", "qwen2.5vl:7b", "qwen3-vl:8b", "gemma3:4b"]
+VLM_OPENAI_SUPPORTED = Literal["gpt-6-luna", "gpt-6.1-terra"]
 VLM_GEMINI_SUPPORTED = Literal[
-    "gemini-3.7-flash",
-    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
 ]
 VLM_ANTHROPIC_SUPPORTED = Literal[
-    "claude-opus-4-7", "claude-sonnet-4-6", "claude-haiku-4-5-20251001"
+    "claude-sonnet-5-6",
+    "claude-opus-5-6",
+    "claude-haiku-5-5",
+    "claude-opus-4-7",
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5-20251001",
 ]
 
 CONF_VLM_PROVIDER = "vlm_provider"
 RECOMMENDED_VLM_PROVIDER: Literal["openai", "ollama", "gemini", "anthropic"] = "ollama"
 
 CONF_OLLAMA_VLM = "ollama_vlm"
-RECOMMENDED_OLLAMA_VLM: VLM_OLLAMA_SUPPORTED = "qwen3-vl:8b"
+RECOMMENDED_OLLAMA_VLM: VLM_OLLAMA_SUPPORTED = "qwen3.5:9b"
 CONF_OLLAMA_VLM_KEEPALIVE = "ollama_vlm_keepalive"
 RECOMMENDED_OLLAMA_VLM_KEEPALIVE: KeepAliveSeconds = 300
 CONF_OLLAMA_VLM_CONTEXT_SIZE = "ollama_vlm_context_size"
@@ -779,7 +879,7 @@ VLM_REPEAT_PENALTY = 1.05  # Ollama only
 VLM_MIRO_STAT = 0  # Ollama only
 
 CONF_OPENAI_VLM = "openai_vlm"
-RECOMMENDED_OPENAI_VLM: VLM_OPENAI_SUPPORTED = "gpt-5-nano"
+RECOMMENDED_OPENAI_VLM: VLM_OPENAI_SUPPORTED = "gpt-6-luna"
 
 CONF_OPENAI_COMPATIBLE_VLM = "openai_compatible_vlm"
 RECOMMENDED_OPENAI_COMPATIBLE_VLM = "gpt-4o"
@@ -871,21 +971,20 @@ VLM_IMAGE_HEIGHT = 1080
 
 # ---------------- Summarization ----------------
 SUMMARIZATION_MODEL_TOP_P = 1.0
-SUMMARIZATION_MODEL_OLLAMA_SUPPORTED = Literal["qwen3:1.7b", "qwen3:8b"]
-SUMMARIZATION_MODEL_OPENAI_SUPPORTED = Literal[
-    "gpt-5-nano", "gpt-6-luna", "gpt-4.1", "gpt-4.1-nano"
-]
+SUMMARIZATION_MODEL_OLLAMA_SUPPORTED = Literal["qwen3.5:9b", "qwen3:1.7b", "qwen3:8b"]
+SUMMARIZATION_MODEL_OPENAI_SUPPORTED = Literal["gpt-6-luna", "gpt-6.1-terra"]
 SUMMARIZATION_MODEL_GEMINI_SUPPORTED = Literal[
-    "gemini-3.7-flash",
-    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-2.5-pro",
-    "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
 ]
 SUMMARIZATION_MODEL_ANTHROPIC_SUPPORTED = Literal[
-    "claude-sonnet-4-6", "claude-haiku-4-5-20251001"
+    "claude-haiku-5-5",
+    "claude-sonnet-5-6",
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5-20251001",
 ]
 
 CONF_SUMMARIZATION_MODEL_PROVIDER = "summarization_provider"
@@ -895,7 +994,7 @@ RECOMMENDED_SUMMARIZATION_MODEL_PROVIDER: Literal[
 
 CONF_OLLAMA_SUMMARIZATION_MODEL = "ollama_summarization_model"
 RECOMMENDED_OLLAMA_SUMMARIZATION_MODEL: SUMMARIZATION_MODEL_OLLAMA_SUPPORTED = (
-    "qwen3:8b"
+    "qwen3.5:9b"
 )
 CONF_OLLAMA_SUMMARIZATION_KEEPALIVE = "ollama_summarization_keepalive"
 RECOMMENDED_OLLAMA_SUMMARIZATION_KEEPALIVE: KeepAliveSeconds = 300
@@ -913,7 +1012,7 @@ SUMMARIZATION_MIRO_STAT = 0  # Ollama only
 
 CONF_OPENAI_SUMMARIZATION_MODEL = "openai_summarization_model"
 RECOMMENDED_OPENAI_SUMMARIZATION_MODEL: SUMMARIZATION_MODEL_OPENAI_SUPPORTED = (
-    "gpt-5-nano"
+    "gpt-6-luna"
 )
 
 CONF_OPENAI_COMPATIBLE_SUMMARIZATION_MODEL = "openai_compatible_summarization_model"
@@ -941,7 +1040,7 @@ RECOMMENDED_SUMMARIZATION_MODEL_TEMPERATURE = 0.2
 # this category (the capability is implied; see subentry_resolver).
 SENTINEL_MODEL_TOP_P = 1.0
 SENTINEL_MODEL_OLLAMA_SUPPORTED = Literal[
-    "qwen3:1.7b", "qwen3:4b", "qwen3:8b", "qwen3:32b", "gpt-oss"
+    "qwen3.5:9b", "qwen3:1.7b", "qwen3:4b", "qwen3:8b", "qwen3:32b", "gpt-oss"
 ]
 SENTINEL_MODEL_OPENAI_SUPPORTED = CHAT_MODEL_OPENAI_SUPPORTED
 SENTINEL_MODEL_GEMINI_SUPPORTED = CHAT_MODEL_GEMINI_SUPPORTED
@@ -953,16 +1052,26 @@ RECOMMENDED_SENTINEL_MODEL_PROVIDER: Literal[
 ] = "ollama"
 
 CONF_OLLAMA_SENTINEL_MODEL = "ollama_sentinel_model"
-RECOMMENDED_OLLAMA_SENTINEL_MODEL: SENTINEL_MODEL_OLLAMA_SUPPORTED = "qwen3:4b"
+RECOMMENDED_OLLAMA_SENTINEL_MODEL: SENTINEL_MODEL_OLLAMA_SUPPORTED = "qwen3.5:9b"
 CONF_OLLAMA_SENTINEL_KEEPALIVE = "ollama_sentinel_keepalive"
 RECOMMENDED_OLLAMA_SENTINEL_KEEPALIVE: KeepAliveSeconds = 300
 CONF_OLLAMA_SENTINEL_CONTEXT_SIZE = "ollama_sentinel_context_size"
 SENTINEL_MODEL_PREDICT = None  # Ollama only; None = the server's default
+# Reply limits for Sentinel's two short calls on an Ollama model with
+# reasoning off (#1065). Some Ollama models and builds reason anyway and
+# write thousands of tokens before the answer, holding the GPU until the call
+# times out; the limit ends such a reply in a few seconds. An explanation is
+# at most two short sentences (220 characters) and a triage verdict one small
+# JSON object, so both fit with room to spare. Discovery replies are long
+# and keep the server's default. Not applied with reasoning on, where the
+# reasoning counts against the limit.
+SENTINEL_EXPLAIN_NUM_PREDICT: int = 300
+SENTINEL_TRIAGE_NUM_PREDICT: int = 200
 SENTINEL_MODEL_REPEAT_PENALTY = 1.05  # Ollama only
 SENTINEL_MIRO_STAT = 0  # Ollama only
 
 CONF_OPENAI_SENTINEL_MODEL = "openai_sentinel_model"
-RECOMMENDED_OPENAI_SENTINEL_MODEL: SENTINEL_MODEL_OPENAI_SUPPORTED = "gpt-5-nano"
+RECOMMENDED_OPENAI_SENTINEL_MODEL: SENTINEL_MODEL_OPENAI_SUPPORTED = "gpt-6-luna"
 
 CONF_OPENAI_COMPATIBLE_SENTINEL_MODEL = "openai_compatible_sentinel_model"
 RECOMMENDED_OPENAI_COMPATIBLE_SENTINEL_MODEL = "gpt-4o"
@@ -1020,6 +1129,10 @@ SUMMARIZATION_COMPACT_PROMPT = (
 )
 # About 1,000 tokens of English notes in every later system prompt.
 SUMMARY_COMPACT_ABOVE_CHARS = 4000
+# Notes that have passed it are shortened at the end of the next turn. That
+# turn's prompt has room for one more turn's notes, so none go missing, but no
+# more: a small context must still fit the question.
+SUMMARY_PROMPT_MAX_CHARS = 5000
 # A rewrite shorter than this left most of the notes out (a refusal, or the
 # newest notes alone), so it is not used.
 SUMMARY_COMPACT_MIN_CHARS = 400
@@ -1029,6 +1142,17 @@ PAST_SUMMARY_NOTE = (
     "(Notes on the earlier turns, oldest first. Where two disagree, the "
     "later one is right.)"
 )
+
+# The Ollama defaults before 3.47.0 (#1107). Where no model name is saved (a
+# cloud feature's Ollama fallback, a feature that is off but whose model still
+# runs), the default itself runs, and an existing server may hold only the
+# older one. core/utils.default_ollama_model then keeps it.
+FORMER_OLLAMA_MODELS: dict[str, str] = {
+    "chat": "gpt-oss",
+    "vlm": "qwen3-vl:8b",
+    "summarization": "qwen3:8b",
+    "sentinel": "qwen3:4b",
+}
 
 # ---------------- Embeddings ----------------
 EMBEDDING_MODEL_OLLAMA_SUPPORTED = Literal["mxbai-embed-large"]
@@ -1044,6 +1168,11 @@ CONF_OLLAMA_EMBEDDING_MODEL = "ollama_embedding_model"
 RECOMMENDED_OLLAMA_EMBEDDING_MODEL: EMBEDDING_MODEL_OLLAMA_SUPPORTED = (
     "mxbai-embed-large"
 )
+
+# How long an Ollama server keeps the embedding model loaded after a call
+# (#1151). It has no default: unset, the request names no keep-alive and the
+# server's own applies, as it did before the setting existed.
+CONF_OLLAMA_EMBEDDING_KEEPALIVE = "ollama_embedding_keepalive"
 
 CONF_OPENAI_EMBEDDING_MODEL = "openai_embedding_model"
 RECOMMENDED_OPENAI_EMBEDDING_MODEL: EMBEDDING_MODEL_OPENAI_SUPPORTED = (
@@ -1212,6 +1341,12 @@ RECOMMENDED_VIDEO_ANALYZER_UNIQUENESS_ENABLED = False
 # official Home Assistant image ships.
 CONF_VIDEO_ANALYZER_EVENT_RECORDING_ENABLED = "video_analyzer_event_recording_enabled"
 RECOMMENDED_VIDEO_ANALYZER_EVENT_RECORDING_ENABLED = False
+# How many frames of one event recording are analyzed (issue #1074). Each frame
+# is one VLM call, so on a GPU shared with voice a lower cap frees it sooner.
+# Upper bound = the long-standing cap, so raising the cost is not offered.
+CONF_VIDEO_ANALYZER_RECORDING_MAX_FRAMES = "video_analyzer_recording_max_frames"
+RECOMMENDED_VIDEO_ANALYZER_RECORDING_MAX_FRAMES = 8
+VIDEO_ANALYZER_RECORDING_MAX_FRAMES_MAX = 8
 # Opt-in per-camera notification cooldown (issue #672), in seconds; 0 disables
 # it. After a sounding push for a camera, later pushes from that camera inside
 # the window replace the same notification card quietly instead of sounding
@@ -1268,16 +1403,25 @@ Always call tools again with your mistakes corrected. Do not repeat mistakes.
 # 10 days") with "try rephrasing", and "tell the user what it reported"
 # stopped both models retrying a correctable
 # error under the rule below. The last sentence only exempts tool results, so
-# the retry rule still governs them.
+# the retry rule still governs them. The sentence about a missing detail
+# (#1120): with get_entity_history bound and ranked first, qwen3.8 answered
+# "How many times has the front door been opened?" (no period) with this
+# rule's "no suitable tool" in 6 of 6 runs, because the tool asked for a
+# period the user had not given.
 TOOL_SUBSET_PROMPT = """
 
 Tool availability: the tools listed for a request are a small subset picked
-for that request. Tools for other tasks, including device history, exist but
-may not be listed this turn. When a request needs home data or a device action
-that none of the listed tools provides, reply that you could not find a
-suitable tool for this request and suggest the user rephrase it. Never say you
-have no access to device history. This rule is only for a missing tool. It does
-not apply when a tool you called returned an error or no data.
+for that request. Tools for other tasks exist but may not be listed this turn.
+When get_entity_history is listed, use it for every question about past device
+states or how often something changed; for what cameras saw, use the camera
+tools. When the user names no period, call it without the times. When a
+request needs home data or a device action that none of the listed tools
+provides, reply that you could not find a suitable tool for this request and
+suggest the user rephrase it. Never say you have no access to device history.
+This rule is only for a missing tool. When a listed tool fits but the request
+leaves out a detail, call the tool anyway: leave the detail out if the tool
+allows it, or use a sensible default. The rule does not apply when a tool you
+called returned an error or no data.
 """
 
 # A recognized voice is quoted in the prompt and can come from any integration,
@@ -1486,6 +1630,17 @@ PROVIDER_TYPE_LABELS: dict[str, str] = {
     "anthropic": "Anthropic",
 }
 
+
+def _compatible_models(default: str, openai_models: Any) -> list[str]:
+    """
+    Return an OpenAI-compatible picker: its own default, then OpenAI's models.
+
+    The compatible lists used to be OpenAI's own; once OpenAI's lists dropped
+    gpt-4o (shut down 2027-01-14), the compatible default left its picker too.
+    """
+    return [default, *(m for m in get_args(openai_models) if m != default)]
+
+
 MODEL_CATEGORY_SPECS: dict[str, dict[str, Any]] = {
     "chat": {
         "provider_key": CONF_CHAT_MODEL_PROVIDER,
@@ -1495,7 +1650,9 @@ MODEL_CATEGORY_SPECS: dict[str, dict[str, Any]] = {
         "recommended_temperature": RECOMMENDED_CHAT_MODEL_TEMPERATURE,
         "providers": {
             "openai": list(get_args(CHAT_MODEL_OPENAI_SUPPORTED)),
-            "openai_compatible": list(get_args(CHAT_MODEL_OPENAI_SUPPORTED)),
+            "openai_compatible": _compatible_models(
+                RECOMMENDED_OPENAI_COMPATIBLE_CHAT_MODEL, CHAT_MODEL_OPENAI_SUPPORTED
+            ),
             "ollama": list(get_args(CHAT_MODEL_OLLAMA_SUPPORTED)),
             "gemini": list(get_args(CHAT_MODEL_GEMINI_SUPPORTED)),
             "anthropic": list(get_args(CHAT_MODEL_ANTHROPIC_SUPPORTED)),
@@ -1523,7 +1680,9 @@ MODEL_CATEGORY_SPECS: dict[str, dict[str, Any]] = {
         "recommended_temperature": RECOMMENDED_VLM_TEMPERATURE,
         "providers": {
             "openai": list(get_args(VLM_OPENAI_SUPPORTED)),
-            "openai_compatible": list(get_args(VLM_OPENAI_SUPPORTED)),
+            "openai_compatible": _compatible_models(
+                RECOMMENDED_OPENAI_COMPATIBLE_VLM, VLM_OPENAI_SUPPORTED
+            ),
             "ollama": list(get_args(VLM_OLLAMA_SUPPORTED)),
             "gemini": list(get_args(VLM_GEMINI_SUPPORTED)),
             "anthropic": list(get_args(VLM_ANTHROPIC_SUPPORTED)),
@@ -1551,7 +1710,10 @@ MODEL_CATEGORY_SPECS: dict[str, dict[str, Any]] = {
         "recommended_temperature": RECOMMENDED_SUMMARIZATION_MODEL_TEMPERATURE,
         "providers": {
             "openai": list(get_args(SUMMARIZATION_MODEL_OPENAI_SUPPORTED)),
-            "openai_compatible": list(get_args(SUMMARIZATION_MODEL_OPENAI_SUPPORTED)),
+            "openai_compatible": _compatible_models(
+                RECOMMENDED_OPENAI_COMPATIBLE_SUMMARIZATION_MODEL,
+                SUMMARIZATION_MODEL_OPENAI_SUPPORTED,
+            ),
             "ollama": list(get_args(SUMMARIZATION_MODEL_OLLAMA_SUPPORTED)),
             "gemini": list(get_args(SUMMARIZATION_MODEL_GEMINI_SUPPORTED)),
             "anthropic": list(get_args(SUMMARIZATION_MODEL_ANTHROPIC_SUPPORTED)),
@@ -1579,7 +1741,10 @@ MODEL_CATEGORY_SPECS: dict[str, dict[str, Any]] = {
         "recommended_temperature": RECOMMENDED_SENTINEL_MODEL_TEMPERATURE,
         "providers": {
             "openai": list(get_args(SENTINEL_MODEL_OPENAI_SUPPORTED)),
-            "openai_compatible": list(get_args(SENTINEL_MODEL_OPENAI_SUPPORTED)),
+            "openai_compatible": _compatible_models(
+                RECOMMENDED_OPENAI_COMPATIBLE_SENTINEL_MODEL,
+                SENTINEL_MODEL_OPENAI_SUPPORTED,
+            ),
             "ollama": list(get_args(SENTINEL_MODEL_OLLAMA_SUPPORTED)),
             "gemini": list(get_args(SENTINEL_MODEL_GEMINI_SUPPORTED)),
             "anthropic": list(get_args(SENTINEL_MODEL_ANTHROPIC_SUPPORTED)),
@@ -1635,6 +1800,8 @@ ACTION_PREFIX = "hga_sentinel_"
 ACT_SNOOZE_24H = "snooze24h"
 # Records the devices a new-device or guest-client finding names as trusted.
 ACT_TRUST = "trust"
+# Turn back on what Sentinel turned off by itself (#789).
+ACT_UNDO = "undo"
 ACT_SNOOZE_ALWAYS = "snoozealways"
 ACT_SNOOZE_CONFIRM = "snoozeconfirm"
 ACT_SNOOZE_CANCEL = "snoozecancel"
@@ -1768,6 +1935,37 @@ AUTOMATION_ACTION_KEYWORDS_REGEX = (
     r"disarm|start|stop|dim|brighten|play|pause|mute|run|trigger|enable|"
     r"disable|toggle|notify|alert|send|announce|broadcast|remind|flash|"
     r"tell|text|warn)\b"
+)
+# A request to do something after a delay ("lock the door in 30 seconds",
+# "turn off the fan after an hour"). Home Assistant runs one through a timer
+# given a command, whose tool's description ("Starts a new timer") ranks far
+# below the device tools for the words of the command itself, so the tool is
+# bound on these phrasings. English only, like the automation markers above;
+# a miss leaves the tool to ranking, a false match costs one unused slot.
+_DELAY_UNIT_WORDS = (
+    r"one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen"
+)
+_DELAY_TENS = r"(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
+_DELAY_UNDER_HUNDRED = (
+    rf"(?:{_DELAY_TENS}(?:[\s-]+(?:{_DELAY_UNIT_WORDS}))?|{_DELAY_UNIT_WORDS})"
+)
+_DELAY_NUMBER = (
+    r"(?:\d+(?:[.,]\d+)?|"
+    # "one hundred", "a hundred and twenty"
+    rf"(?:a|one|two|three)\s+hundred(?:\s+(?:and\s+)?{_DELAY_UNDER_HUNDRED})?|"
+    rf"{_DELAY_UNDER_HUNDRED}|a|an|a\s+few|a\s+couple(?:\s+of)?|"
+    r"a\s+half|half\s+an?|an?\s+half)"
+)
+_DELAY_UNIT = r"(?:secs?|seconds?|mins?|minutes?|hrs?|hours?)"
+_DELAY_AMOUNT = rf"{_DELAY_NUMBER}(?:\s+and\s+a\s+half)?(?:\s+more)?[\s-]*{_DELAY_UNIT}"
+DELAYED_COMMAND_REGEX = (
+    r"(?i)\b(?:"
+    # "in 30 seconds", "after an hour", "in 5m", "in 2h30m" (typed units)
+    rf"(?:in|after)\s+(?:{_DELAY_AMOUNT}|\d+\s*[hms](?:\s*\d+\s*[hms]?){{0,2}})|"
+    # "10 minutes from now"
+    rf"{_DELAY_AMOUNT}\s+from\s+now"
+    r")\b"
 )
 
 # Referential follow-up signals: a turn that points back at the previous one

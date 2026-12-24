@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any, cast
 
@@ -12,6 +13,7 @@ from homeassistant.util import dt as dt_util
 from custom_components.home_generative_agent.const import (
     ACTION_POLICY_AUTO_EXECUTE,
     ACTION_POLICY_PROMPT_USER,
+    CONF_SENTINEL_AUTO_EXEC_CANARY_MODE,
     CONF_SENTINEL_AUTO_EXECUTE_ALLOWED_SERVICES,
     CONF_SENTINEL_AUTO_EXECUTE_MAX_ACTIONS_PER_HOUR,
     CONF_SENTINEL_AUTO_EXECUTION_ENABLED,
@@ -22,9 +24,11 @@ from custom_components.home_generative_agent.const import (
     DATA_QUALITY_UNAVAILABLE,
 )
 from custom_components.home_generative_agent.sentinel.execution import (
+    ExecutionState,
     SentinelExecutionService,
 )
 from custom_components.home_generative_agent.sentinel.models import (
+    SWITCHED_ON_AGAIN_EVIDENCE_KEY,
     AnomalyFinding,
     Severity,
 )
@@ -330,7 +334,7 @@ def test_actions_older_than_an_hour_do_not_count() -> None:
     result = svc.evaluate_canary(finding, snapshot, 2, _NOW)
 
     assert result.action_policy_path == ACTION_POLICY_AUTO_EXECUTE
-    svc.commit_auto_execute(cast("str", result.execution_id), _NOW)
+    svc.commit_auto_execute(cast("str", result.idempotency_key), _NOW)
     assert svc._recent_action_times == [_NOW]
 
 
@@ -340,7 +344,7 @@ def test_actions_older_than_an_hour_do_not_count() -> None:
 
 
 def test_a_committed_action_is_a_duplicate_until_its_window_ends() -> None:
-    """The same decision is refused inside the window and allowed after it."""
+    """The same event is refused inside its own window and allowed after it."""
     svc = SentinelExecutionService(_FULL_OPTIONS)
     snapshot = _make_snapshot(last_changed="2025-01-01T00:59:50+00:00")
     finding = _make_finding(
@@ -349,19 +353,51 @@ def test_a_committed_action_is_a_duplicate_until_its_window_ends() -> None:
 
     first = svc.evaluate_canary(finding, snapshot, 2, _NOW)
     assert first.action_policy_path == ACTION_POLICY_AUTO_EXECUTE
-    svc.commit_auto_execute(cast("str", first.execution_id), _NOW)
+    key = cast("str", first.idempotency_key)
+    svc.commit_auto_execute(key, _NOW)
 
     second = svc.evaluate_canary(finding, snapshot, 2, _NOW)
     assert second.action_policy_path == ACTION_POLICY_PROMPT_USER
     assert second.block_reason == "idempotency_duplicate"
-    assert second.execution_id == first.execution_id
+    assert second.idempotency_key == key
+    # Each decision has its own id: records and Undo never share one (#1194).
+    assert second.execution_id != first.execution_id
 
-    svc._idempotency_window_reset_at -= 16 * 60  # the default window is 15 min
+    # Rolling: 14 minutes after its own count it is still a repeat...
+    svc._idempotency_seen[key] -= 14 * 60
+    assert svc.evaluate_canary(finding, snapshot, 2, _NOW).block_reason == (
+        "idempotency_duplicate"
+    )
+    # ...and past the 15-minute default it is not.
+    svc._idempotency_seen[key] -= 2 * 60
     third = svc.evaluate_canary(finding, snapshot, 2, _NOW)
     assert third.action_policy_path == ACTION_POLICY_AUTO_EXECUTE
-    # The next commit starts a new window holding only its own id.
+    # The next commit forgets the keys whose window has passed.
     svc.commit_auto_execute("next", _NOW)
-    assert svc._idempotency_seen == {"next"}
+    assert set(svc._idempotency_seen) == {"next"}
+
+
+def test_a_plug_switched_on_again_is_not_a_repeat_of_its_first_alert() -> None:
+    """A new event of the same anomaly gets its own key (#1194)."""
+    svc = SentinelExecutionService(_FULL_OPTIONS)
+    snapshot = _make_snapshot(last_changed="2025-01-01T00:59:50+00:00")
+    first = _make_finding(anomaly_id="plug_trip", suggested_actions=["light.turn_off"])
+    allowed = svc.evaluate_canary(first, snapshot, 2, _NOW)
+    svc.commit_auto_execute(cast("str", allowed.idempotency_key), _NOW)
+
+    again = replace(
+        first,
+        evidence={
+            **first.evidence,
+            SWITCHED_ON_AGAIN_EVIDENCE_KEY: {
+                "light.kitchen": "2025-01-01T00:59:55+00:00"
+            },
+        },
+    )
+    result = svc.evaluate_canary(again, snapshot, 2, _NOW)
+
+    assert result.action_policy_path == ACTION_POLICY_AUTO_EXECUTE
+    assert result.idempotency_key != allowed.idempotency_key
 
 
 @pytest.mark.parametrize("window", [0, -5, None, "soon"])
@@ -564,7 +600,7 @@ def test_canary_no_side_effects_when_would_auto_execute() -> None:
 
     # Capture state before canary call.
     times_before = list(svc._recent_action_times)
-    seen_before = set(svc._idempotency_seen)
+    seen_before = dict(svc._idempotency_seen)
 
     result = svc.evaluate_canary(finding, snapshot, 2, _NOW)
 
@@ -586,7 +622,7 @@ def test_the_hourly_limit_counts_committed_actions_only() -> None:
         f = _make_finding(anomaly_id=f"fill_{i}", suggested_actions=["light.turn_off"])
         approved = svc.evaluate_canary(f, snapshot, 2, _NOW)
         assert approved.action_policy_path == ACTION_POLICY_AUTO_EXECUTE
-        svc.commit_auto_execute(cast("str", approved.execution_id), _NOW)
+        svc.commit_auto_execute(cast("str", approved.idempotency_key), _NOW)
     one_more = _make_finding(anomaly_id="over", suggested_actions=["light.turn_off"])
     result = svc.evaluate_canary(one_more, snapshot, 2, _NOW)
     assert result.action_policy_path == ACTION_POLICY_PROMPT_USER
@@ -617,10 +653,10 @@ def test_commit_auto_execute_records_state_after_pure_evaluation() -> None:
     assert not svc._recent_action_times
     assert not svc._idempotency_seen
 
-    svc.commit_auto_execute(cast("str", result.execution_id), _NOW)
+    svc.commit_auto_execute(cast("str", result.idempotency_key), _NOW)
 
     assert len(svc._recent_action_times) == 1
-    assert result.execution_id in svc._idempotency_seen
+    assert result.idempotency_key in svc._idempotency_seen
 
 
 def test_commit_auto_execute_enables_future_duplicate_block() -> None:
@@ -640,9 +676,69 @@ def test_commit_auto_execute_enables_future_duplicate_block() -> None:
     )
 
     first = svc.evaluate_canary(finding, snapshot, 2, _NOW)
-    svc.commit_auto_execute(cast("str", first.execution_id), _NOW)
+    svc.commit_auto_execute(cast("str", first.idempotency_key), _NOW)
     second = svc.evaluate_canary(finding, snapshot, 2, _NOW)
 
     assert first.action_policy_path == ACTION_POLICY_AUTO_EXECUTE
     assert second.action_policy_path == ACTION_POLICY_PROMPT_USER
     assert second.block_reason == "idempotency_duplicate"
+
+
+# ---------------------------------------------------------------------------
+# Counts that outlive the service, and the stop (#789)
+# ---------------------------------------------------------------------------
+
+
+def test_the_hourly_count_is_kept_for_the_next_service() -> None:
+    """An options save builds a new service; the hour does not start again."""
+    opts = {**_FULL_OPTIONS, CONF_SENTINEL_AUTO_EXECUTE_MAX_ACTIONS_PER_HOUR: 1}
+    state = ExecutionState()
+    snapshot = _make_snapshot(last_changed="2025-01-01T00:59:50+00:00")
+    finding = _make_finding(anomaly_id="a1", suggested_actions=["light.turn_off"])
+    first = SentinelExecutionService(opts, state=state)
+    allowed = first.evaluate_canary(finding, snapshot, 2, _NOW)
+    assert allowed.action_policy_path == ACTION_POLICY_AUTO_EXECUTE
+    first.commit_auto_execute(cast("str", allowed.idempotency_key), _NOW)
+
+    second = SentinelExecutionService(dict(opts), state=state)
+    other = _make_finding(anomaly_id="a2", suggested_actions=["light.turn_off"])
+
+    assert second.evaluate_canary(other, snapshot, 2, _NOW).block_reason == (
+        "rate_limit_exceeded"
+    )
+    # Without the shared state it would run.
+    fresh = SentinelExecutionService(dict(opts))
+    assert fresh.evaluate_canary(other, snapshot, 2, _NOW).block_reason is None
+
+
+def test_a_dry_run_and_live_execution_count_apart() -> None:
+    """What a dry run would have run costs no live action its place."""
+    opts = {**_FULL_OPTIONS, CONF_SENTINEL_AUTO_EXECUTE_MAX_ACTIONS_PER_HOUR: 1}
+    state = ExecutionState()
+    snapshot = _make_snapshot(last_changed="2025-01-01T00:59:50+00:00")
+    finding = _make_finding(anomaly_id="a1", suggested_actions=["light.turn_off"])
+    dry = SentinelExecutionService(
+        {**opts, CONF_SENTINEL_AUTO_EXEC_CANARY_MODE: True}, state=state
+    )
+    would = dry.evaluate_canary(finding, snapshot, 2, _NOW)
+    dry.commit_auto_execute(cast("str", would.idempotency_key), _NOW)
+    # The dry run meets its own limit, as live execution would.
+    assert dry.evaluate_canary(finding, snapshot, 2, _NOW).block_reason == (
+        "rate_limit_exceeded"
+    )
+
+    live = SentinelExecutionService(dict(opts), state=state)
+
+    assert live.evaluate_canary(finding, snapshot, 2, _NOW).block_reason is None
+
+
+def test_a_stop_leaves_every_action_to_the_user() -> None:
+    svc = SentinelExecutionService(_FULL_OPTIONS)
+    svc.is_stopped = lambda: True
+    snapshot = _make_snapshot(last_changed="2025-01-01T00:59:50+00:00")
+    finding = _make_finding(anomaly_id="a1", suggested_actions=["light.turn_off"])
+
+    result = svc.evaluate_canary(finding, snapshot, 3, _NOW)
+
+    assert result.action_policy_path == ACTION_POLICY_PROMPT_USER
+    assert result.block_reason == "actions_stopped"

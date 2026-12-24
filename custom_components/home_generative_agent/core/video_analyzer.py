@@ -46,12 +46,14 @@ from ..const import (  # noqa: TID252
     CONF_VIDEO_ANALYZER_MODE,
     CONF_VIDEO_ANALYZER_MOTION_CAMERA_MAP,
     CONF_VIDEO_ANALYZER_NOTIFICATION_COOLDOWN_S,
+    CONF_VIDEO_ANALYZER_RECORDING_MAX_FRAMES,
     CONF_VIDEO_ANALYZER_UNIQUENESS_ENABLED,
     CONF_VIDEO_MODEL_SEMAPHORE,
     CONF_VLM_PROMPT_EXTRA,
     CONF_VLM_RESPONSE_LANGUAGE,
     RECOMMENDED_VIDEO_ANALYZER_HOUSE_NOTIFICATION_COOLDOWN_S,
     RECOMMENDED_VIDEO_ANALYZER_NOTIFICATION_COOLDOWN_S,
+    RECOMMENDED_VIDEO_ANALYZER_RECORDING_MAX_FRAMES,
     RECOMMENDED_VIDEO_MODEL_SEMAPHORE,
     RECOMMENDED_VLM_PROMPT_EXTRA,
     RECOMMENDED_VLM_RESPONSE_LANGUAGE,
@@ -70,6 +72,7 @@ from ..const import (  # noqa: TID252
     VIDEO_ANALYZER_MOTION_SCAN_INTERVAL,
     VIDEO_ANALYZER_NOTIFICATION_COOLDOWN_MAX_S,
     VIDEO_ANALYZER_PROMPT,
+    VIDEO_ANALYZER_RECORDING_MAX_FRAMES_MAX,
     VIDEO_ANALYZER_SCAN_INTERVAL,
     VIDEO_ANALYZER_SIMILARITY_THRESHOLD,
     VIDEO_ANALYZER_SNAPSHOT_ROOT,
@@ -891,6 +894,39 @@ class _Metrics:
     )
 
 
+def _log_dropped_batch(label: str, exc: BaseException) -> None:
+    """
+    Log a camera batch that failed and was dropped.
+
+    A refusal (stalled provider or open breaker) was reported once already,
+    so it gets a debug line, as per frame (#890). Another HomeAssistantError
+    is an outage, such as every embedding provider being down: one warning
+    per batch, with the traceback only at debug. Anything else is a bug and
+    keeps its traceback.
+    """
+    if isinstance(exc, ProviderRefusedError):
+        LOGGER.debug("%s skipped; batch dropped: %s", label, exc)
+    elif isinstance(exc, HomeAssistantError):
+        LOGGER.warning("%s failed; batch dropped: %s", label, exc)
+        LOGGER.debug("%s failure detail", label, exc_info=exc)
+    else:
+        LOGGER.error("%s failed; batch dropped", label, exc_info=exc)
+
+
+def _log_flush_failure(name: str, task: asyncio.Task[Any]) -> None:
+    """
+    Log a one-off analysis that failed; the batch is dropped.
+
+    Nothing awaits these tasks, so without this an error reaches Home
+    Assistant as "Task exception was never retrieved" with a traceback.
+    """
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        _log_dropped_batch(name, exc)
+
+
 def _video_call_configurable(
     model: Any, deployment: str, *, num_predict: int
 ) -> dict[str, Any]:
@@ -1188,6 +1224,7 @@ class VideoAnalyzer:
         if isinstance(task, asyncio.Task):
             self._flush_tasks.add(task)
             task.add_done_callback(self._flush_tasks.discard)
+            task.add_done_callback(partial(_log_flush_failure, name))
 
     async def _get_batch(
         self,
@@ -1712,13 +1749,10 @@ class VideoAnalyzer:
                         )
 
                     await self._analyze_and_finalize(camera_id, ordered)
-                except Exception:
+                except Exception as exc:  # noqa: BLE001
                     # Batch is dropped but the worker must survive; a dead
                     # worker silently disables camera analysis (issue #473).
-                    LOGGER.exception(
-                        "[%s] Worker error; batch dropped, worker continues",
-                        camera_id,
-                    )
+                    _log_dropped_batch(f"[{camera_id}] Worker", exc)
                     await asyncio.sleep(_WORKER_ERROR_BACKOFF_SEC)
         except asyncio.CancelledError:
             LOGGER.debug("[%s] Worker cancelled", camera_id)
@@ -1804,6 +1838,23 @@ class VideoAnalyzer:
             # OverflowError: a stored "inf" or "1e999"; junk like any other.
             return 0
         return min(maximum, max(0, seconds))
+
+    def _recording_max_frames(self) -> int:
+        """
+        Return how many frames of one event recording to analyze (#1074).
+
+        A malformed stored value falls back to the default, never to 0: zero
+        frames would drop the recording and analyze nothing for the event.
+        """
+        raw = self.entry.runtime_data.options.get(
+            CONF_VIDEO_ANALYZER_RECORDING_MAX_FRAMES,
+            RECOMMENDED_VIDEO_ANALYZER_RECORDING_MAX_FRAMES,
+        )
+        try:
+            frames = int(float(raw))
+        except (TypeError, ValueError, OverflowError):
+            return RECOMMENDED_VIDEO_ANALYZER_RECORDING_MAX_FRAMES
+        return min(VIDEO_ANALYZER_RECORDING_MAX_FRAMES_MAX, max(1, frames))
 
     def _notification_cooldown_s(self) -> int:
         """Return the per-camera cooldown in seconds; 0 when off or malformed."""
@@ -3923,7 +3974,11 @@ class VideoAnalyzer:
                 )
                 frames = await extract_frames(binary, clip, work_dir)
                 kept = await self._stamp_recording_frames(
-                    camera_id, snapshot_dir, started, len(frames), thin_frames(frames)
+                    camera_id,
+                    snapshot_dir,
+                    started,
+                    len(frames),
+                    thin_frames(frames, self._recording_max_frames()),
                 )
             except RecordingError as err:
                 self._record_recording_failure(camera_id, event_id, str(err))

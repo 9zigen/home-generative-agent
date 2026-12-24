@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from functools import cache
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.const import (
@@ -35,6 +36,7 @@ from ..const import (  # noqa: TID252
     CONF_FEATURE_MODEL_REASONING_BY_MODEL,
     CONF_FEATURE_MODEL_TEMPERATURE,
     CONF_FEATURE_MODEL_TOP_P,
+    CONF_FEATURE_PROVIDER_DEPLOYMENT,
     CONF_GEMINI_API_KEY,
     CONF_GEMINI_CHAT_MODEL,
     CONF_GEMINI_EMBEDDING_MODEL,
@@ -45,6 +47,7 @@ from ..const import (  # noqa: TID252
     CONF_OLLAMA_CHAT_KEEPALIVE,
     CONF_OLLAMA_CHAT_MODEL,
     CONF_OLLAMA_CHAT_URL,
+    CONF_OLLAMA_EMBEDDING_KEEPALIVE,
     CONF_OLLAMA_EMBEDDING_MODEL,
     CONF_OLLAMA_EMBEDDING_URL,
     CONF_OLLAMA_REASONING,
@@ -73,8 +76,12 @@ from ..const import (  # noqa: TID252
     CONF_SENTINEL_APPLIANCE_POWER_THRESHOLD_W,
     CONF_SENTINEL_AUTH_IP_RETENTION_DAYS,
     CONF_SENTINEL_AUTO_EXEC_CANARY_MODE,
+    CONF_SENTINEL_AUTO_EXECUTE_ALLOWED_SERVICES,
+    CONF_SENTINEL_AUTO_EXECUTE_MAX_ACTIONS_PER_HOUR,
     CONF_SENTINEL_AUTO_EXECUTION_ENABLED,
     CONF_SENTINEL_AUTONOMY_LEVEL,
+    CONF_SENTINEL_AWAY_PLUG_DELAY_MIN,
+    CONF_SENTINEL_AWAY_PLUGS,
     CONF_SENTINEL_BASELINE_DOW_MIN_SAMPLES,
     CONF_SENTINEL_BASELINE_DRIFT_THRESHOLD_PCT,
     CONF_SENTINEL_BASELINE_ENABLED,
@@ -131,13 +138,10 @@ from ..const import (  # noqa: TID252
     RECOMMENDED_GEMINI_SUMMARIZATION_MODEL,
     RECOMMENDED_GEMINI_VLM,
     RECOMMENDED_OLLAMA_CHAT_KEEPALIVE,
-    RECOMMENDED_OLLAMA_CHAT_MODEL,
     RECOMMENDED_OLLAMA_CONTEXT_SIZE,
     RECOMMENDED_OLLAMA_EMBEDDING_MODEL,
     RECOMMENDED_OLLAMA_SUMMARIZATION_KEEPALIVE,
-    RECOMMENDED_OLLAMA_SUMMARIZATION_MODEL,
     RECOMMENDED_OLLAMA_URL,
-    RECOMMENDED_OLLAMA_VLM,
     RECOMMENDED_OLLAMA_VLM_KEEPALIVE,
     RECOMMENDED_OLLAMA_VLM_URL,
     RECOMMENDED_OPENAI_CHAT_MODEL,
@@ -148,6 +152,8 @@ from ..const import (  # noqa: TID252
     RECOMMENDED_SENTINEL_APPLIANCE_POWER_THRESHOLD_W,
     RECOMMENDED_SENTINEL_AUTH_IP_RETENTION_DAYS,
     RECOMMENDED_SENTINEL_AUTONOMY_LEVEL,
+    RECOMMENDED_SENTINEL_AWAY_PLUG_DELAY_MIN,
+    RECOMMENDED_SENTINEL_AWAY_PLUGS,
     RECOMMENDED_SENTINEL_BASELINE_DOW_MIN_SAMPLES,
     RECOMMENDED_SENTINEL_BASELINE_DRIFT_THRESHOLD_PCT,
     RECOMMENDED_SENTINEL_BASELINE_ENABLED,
@@ -188,6 +194,11 @@ from ..const import (  # noqa: TID252
     SUBENTRY_TYPE_FEATURE,
     SUBENTRY_TYPE_MODEL_PROVIDER,
     SUBENTRY_TYPE_SENTINEL,
+)
+from ..sentinel.autonomy import (  # noqa: TID252
+    actions_per_hour,
+    allowed_action_services,
+    dry_run,
 )
 from .db_utils import build_postgres_uri
 from .subentry_types import FeatureConfig, ModelProviderConfig, ProviderType
@@ -287,15 +298,18 @@ def _feature_chain(
     only then is anything that cannot serve *category* dropped, so an incapable
     pin promotes their next ranked choice rather than discarding the list.
 
+    A pin naming a deleted provider (#1118) is skipped like an incapable one,
+    so the user's ranked fallbacks still come before automatic selection.
+
     An empty result means nothing the user ranked can serve the category, and
     the caller falls back to automatic selection. Callers must not do that
     themselves - see _resolve_category_providers, which owns the whole
     decision so the three resolvers cannot disagree.
     """
-    pinned = providers_by_id.get(feature.model_provider_id or "")
-    if not pinned:
+    if not feature.model_provider_id:
         return []
-    candidates = [pinned]
+    pinned = providers_by_id.get(feature.model_provider_id)
+    candidates = [pinned] if pinned else []
     for fb_id in feature.fallback_provider_ids or []:
         fb = providers_by_id.get(fb_id)
         if (
@@ -441,6 +455,8 @@ def _apply_sentinel_options(
         CONF_SENTINEL_APPLIANCE_DURATION_MIN: (
             RECOMMENDED_SENTINEL_APPLIANCE_DURATION_MIN
         ),
+        CONF_SENTINEL_AWAY_PLUGS: list(RECOMMENDED_SENTINEL_AWAY_PLUGS),
+        CONF_SENTINEL_AWAY_PLUG_DELAY_MIN: RECOMMENDED_SENTINEL_AWAY_PLUG_DELAY_MIN,
         CONF_SENTINEL_NETWORK_ENABLED: RECOMMENDED_SENTINEL_NETWORK_ENABLED,
         CONF_SENTINEL_NETWORK_OFFLINE_DEVICE_MIN: (
             RECOMMENDED_SENTINEL_NETWORK_OFFLINE_DEVICE_MIN
@@ -486,10 +502,22 @@ def _apply_sentinel_options(
         ),
     }
 
-    # Automatic actions are not offered yet (#789): a value an older build or
-    # a hand edit left in the entry options must not turn them on.
+    # Automatic actions run only as a dry run so far (#789): nothing turns
+    # live execution on, and the dry run and its settings are read from the
+    # Sentinel subentry alone, so a value an older build or a hand edit left
+    # in the entry options changes nothing.
     options[CONF_SENTINEL_AUTO_EXECUTION_ENABLED] = False
-    options[CONF_SENTINEL_AUTO_EXEC_CANARY_MODE] = False
+    stored = dict(sentinel_subentry.data) if sentinel_subentry is not None else {}
+    # Read as the form stores them: a hand edit cannot widen what is allowed.
+    options[CONF_SENTINEL_AUTO_EXEC_CANARY_MODE] = dry_run(
+        stored.get(CONF_SENTINEL_AUTO_EXEC_CANARY_MODE)
+    )
+    options[CONF_SENTINEL_AUTO_EXECUTE_ALLOWED_SERVICES] = allowed_action_services(
+        stored.get(CONF_SENTINEL_AUTO_EXECUTE_ALLOWED_SERVICES)
+    )
+    options[CONF_SENTINEL_AUTO_EXECUTE_MAX_ACTIONS_PER_HOUR] = actions_per_hour(
+        stored.get(CONF_SENTINEL_AUTO_EXECUTE_MAX_ACTIONS_PER_HOUR)
+    )
 
     if sentinel_subentry is None:
         for key, value in {**sentinel_defaults, **autonomy_defaults}.items():
@@ -587,7 +615,12 @@ def _ollama_legacy_provider_settings(
     base_url: str,
     categories: set[str],
 ) -> dict[str, Any]:
-    """Build settings for a legacy Ollama provider."""
+    """
+    Build settings for a legacy Ollama provider.
+
+    A model name never saved stays None: setup then picks the default from what
+    the server has (#1107).
+    """
     settings: dict[str, Any] = {
         "name": name,
         "provider_type": "ollama",
@@ -598,9 +631,7 @@ def _ollama_legacy_provider_settings(
         settings.update(
             {
                 "chat_url": base_url,
-                "chat_model": options.get(
-                    CONF_OLLAMA_CHAT_MODEL, RECOMMENDED_OLLAMA_CHAT_MODEL
-                ),
+                "chat_model": options.get(CONF_OLLAMA_CHAT_MODEL),
                 "chat_keepalive": options.get(
                     CONF_OLLAMA_CHAT_KEEPALIVE, RECOMMENDED_OLLAMA_CHAT_KEEPALIVE
                 ),
@@ -615,7 +646,7 @@ def _ollama_legacy_provider_settings(
         settings.update(
             {
                 "vlm_url": base_url,
-                "vlm_model": options.get(CONF_OLLAMA_VLM, RECOMMENDED_OLLAMA_VLM),
+                "vlm_model": options.get(CONF_OLLAMA_VLM),
                 "vlm_keepalive": options.get(
                     CONF_OLLAMA_VLM_KEEPALIVE, RECOMMENDED_OLLAMA_VLM_KEEPALIVE
                 ),
@@ -629,10 +660,7 @@ def _ollama_legacy_provider_settings(
         settings.update(
             {
                 "summarization_url": base_url,
-                "summarization_model": options.get(
-                    CONF_OLLAMA_SUMMARIZATION_MODEL,
-                    RECOMMENDED_OLLAMA_SUMMARIZATION_MODEL,
-                ),
+                "summarization_model": options.get(CONF_OLLAMA_SUMMARIZATION_MODEL),
                 "summarization_keepalive": options.get(
                     CONF_OLLAMA_SUMMARIZATION_KEEPALIVE,
                     RECOMMENDED_OLLAMA_SUMMARIZATION_KEEPALIVE,
@@ -782,11 +810,18 @@ def legacy_model_provider_configs(
 def resolve_model_provider_configs(
     entry: ConfigEntry, options: Mapping[str, Any]
 ) -> dict[str, ModelProviderConfig]:
-    """Return explicit provider subentries or legacy fallbacks."""
-    providers = get_model_provider_subentries(None, entry)
-    if providers:
-        return providers
-    return legacy_model_provider_configs(entry, options)
+    """
+    Return the entry's Model Provider subentries; none means no provider.
+
+    The pre-subentry options are turned into subentries once, by the v2 -> v3
+    migration, and every entry that reaches setup has been through it. An
+    entry with no Model Provider is therefore a new one, or one whose last
+    provider was deleted, and it has nothing to run on. Building the legacy
+    "Primary Ollama" here made such an entry probe and use a server at the
+    default URL that nobody had configured (#1118).
+    """
+    _ = options  # the legacy options are read by the migration only
+    return get_model_provider_subentries(None, entry)
 
 
 def _feature_from_subentry(subentry: ConfigSubentry) -> FeatureConfig:
@@ -806,6 +841,12 @@ def _feature_from_subentry(subentry: ConfigSubentry) -> FeatureConfig:
         model=dict(data.get(CONF_FEATURE_MODEL, {})),
         config=dict(data.get("config", {})),
         fallback_provider_ids=fallback_provider_ids,
+        provider_deployment=(
+            stored
+            if (stored := data.get(CONF_FEATURE_PROVIDER_DEPLOYMENT))
+            in ("edge", "cloud")
+            else None
+        ),
     )
 
 
@@ -1018,6 +1059,7 @@ def _apply_feature_model_to_options(
             "vlm": CONF_OLLAMA_VLM_KEEPALIVE,
             "summarization": CONF_OLLAMA_SUMMARIZATION_KEEPALIVE,
             "sentinel": CONF_OLLAMA_SENTINEL_KEEPALIVE,
+            "embedding": CONF_OLLAMA_EMBEDDING_KEEPALIVE,
         }
         context_map = {
             "chat": CONF_OLLAMA_CHAT_CONTEXT_SIZE,
@@ -1067,12 +1109,19 @@ def _warn_unserved_opt_in(
     category_provider: Mapping[str, ModelProviderConfig],
     providers_by_id: Mapping[str, ModelProviderConfig],
 ) -> None:
-    """Log an opt-in feature that names no provider (none chosen, or deleted)."""
+    """
+    Log an opt-in feature that names no provider (none chosen, or deleted).
+
+    Not one held local: it does not run on the Conversation model, and setup
+    says so in a line of its own (#1216).
+    """
+    held = features_held_local(features, providers_by_id)
     for feature in features.values():
         cat = FEATURE_CATEGORY_MAP.get(feature.feature_type)
         if (
             cat in OPT_IN_CATEGORIES
             and cat not in category_provider
+            and cat not in held
             and not providers_by_id.get(feature.model_provider_id or "")
         ):
             LOGGER.warning(
@@ -1082,6 +1131,125 @@ def _warn_unserved_opt_in(
                 feature.feature_type,
                 cat,
             )
+
+
+def _warn_moved_features(
+    demoted: list[tuple[FeatureConfig, str, ModelProviderConfig]],
+    dangling: list[tuple[FeatureConfig, str]],
+    category_provider: Mapping[str, ModelProviderConfig],
+    kept_local: Mapping[str, FeatureConfig],
+) -> None:
+    """Log each feature that does not run on the provider it is assigned."""
+    for feature, cat, pinned in demoted:
+        replacement = category_provider.get(cat)
+        LOGGER.warning(
+            "Feature '%s' is assigned model provider '%s' (%s), which has "
+            "no %s support; %s. Reassign the feature to a provider that "
+            "supports %s to silence this.",
+            feature.feature_type,
+            pinned.name,
+            pinned.provider_type,
+            cat,
+            f"using '{replacement.name}' instead"
+            if replacement
+            else "it runs on the Conversation model instead"
+            if cat in OPT_IN_CATEGORIES
+            else "no configured provider can serve it either",
+            cat,
+        )
+    # Deleting a provider reloads at once (#1115), and the feature moves to
+    # the first provider that can serve it: say where it went. A feature whose
+    # deleted provider was local moves only to another local one (#1216);
+    # with none, it runs nothing, and setup says so in Repairs. An opt-in
+    # category with no ranked fallback left is not filled from other
+    # providers, and _warn_unserved_opt_in already says it runs on the
+    # Conversation model.
+    for feature, cat in dangling:
+        replacement = category_provider.get(cat)
+        if cat in OPT_IN_CATEGORIES and replacement is None:
+            continue
+        if replacement is None and cat in kept_local:
+            LOGGER.warning(
+                "Feature '%s' is assigned a local model provider that no "
+                "longer exists, and no other local provider can serve %s. It "
+                "is not moved to a cloud provider on its own, so it does not "
+                "run. Reconfigure the feature to choose its provider.",
+                feature.feature_type,
+                cat,
+            )
+            continue
+        LOGGER.warning(
+            "Feature '%s' is assigned a model provider that no longer exists; "
+            "%s. Reconfigure the feature to choose its provider.",
+            feature.feature_type,
+            f"using '{replacement.name}' ({replacement.provider_type}, "
+            f"{replacement.deployment}) instead"
+            if replacement
+            else "no configured provider can serve it",
+        )
+
+
+def _warn_deleted_fallbacks(
+    features: Mapping[str, FeatureConfig],
+    providers_by_id: Mapping[str, ModelProviderConfig],
+) -> None:
+    """
+    Log each feature whose ranked fallbacks name a deleted provider (#1118).
+
+    _feature_chain skips such an id, so the feature has fewer fallbacks than
+    its form shows, or none, and nothing else says so: the deleted-provider
+    warning above covers only the provider the feature is assigned.
+    """
+    # With no provider at all the no-provider notice says what to do, and the
+    # feature form cannot drop the ids until one exists.
+    if not providers_by_id:
+        return
+    for feature in features.values():
+        if not FEATURE_CATEGORY_MAP.get(feature.feature_type):
+            continue
+        ranked = dict.fromkeys(feature.fallback_provider_ids or [])
+        missing = [fb_id for fb_id in ranked if fb_id not in providers_by_id]
+        if not missing:
+            continue
+        LOGGER.warning(
+            "Feature '%s' ranks %d fallback model provider(s) that no longer "
+            "exist; they are skipped. Open the feature and save it to choose "
+            "its fallbacks again.",
+            feature.feature_type,
+            len(missing),
+        )
+
+
+def _kept_local(
+    features: Mapping[str, FeatureConfig],
+    providers_by_id: Mapping[str, ModelProviderConfig],
+) -> dict[str, FeatureConfig]:
+    """
+    Return {category: feature} for features that must not move to the cloud.
+
+    A feature whose assigned provider was deleted, was local when setup last
+    saw it, and has no ranked fallback left to serve the category (#1216).
+    Automatic selection would otherwise hand it to the first capable provider,
+    and with only cloud ones left, conversation text, camera images or home
+    state would go to a service the user never chose for the feature. A ranked
+    fallback is the user's own choice, cloud or not, and is not touched here.
+
+    A feature with no record of its provider's deployment (the provider was
+    deleted before a version that records it ran) is not kept: nothing says
+    it was local.
+    """
+    kept: dict[str, FeatureConfig] = {}
+    for feature in features.values():
+        cat = FEATURE_CATEGORY_MAP.get(feature.feature_type)
+        if (
+            cat
+            and feature.model_provider_id
+            and feature.model_provider_id not in providers_by_id
+            and feature.provider_deployment == "edge"
+            and not _feature_chain(feature, providers_by_id, cat)
+        ):
+            kept.setdefault(cat, feature)
+    return kept
 
 
 def _resolve_category_providers(
@@ -1101,11 +1269,16 @@ def _resolve_category_providers(
     never built, the other one built twice, and no fallback notification
     because the ids appeared to match.
 
-    *warn* logs a dropped pin. Only the caller that runs on every reload sets
-    it, so one reconfigure does not print the same line three times.
+    *warn* logs each feature that does not run on its assigned provider: a
+    dropped pin (the provider cannot serve the category) or a deleted one. It
+    also logs a feature whose ranked fallbacks name a deleted provider.
+    Only the caller that runs on every reload sets it, so one reconfigure does
+    not print the same line three times.
     """
     category_provider: dict[str, ModelProviderConfig] = {}
     demoted: list[tuple[FeatureConfig, str, ModelProviderConfig]] = []
+    # Pinned to a provider that no longer exists (deleted, #1115).
+    dangling: list[tuple[FeatureConfig, str]] = []
 
     for feature in features.values():
         cat = FEATURE_CATEGORY_MAP.get(feature.feature_type)
@@ -1117,45 +1290,41 @@ def _resolve_category_providers(
         pinned = providers_by_id.get(feature.model_provider_id or "")
         if pinned and (not chain or chain[0].entry_id != pinned.entry_id):
             demoted.append((feature, cat, pinned))
+        elif feature.model_provider_id and not pinned:
+            dangling.append((feature, cat))
+
+    kept_local = _kept_local(features, providers_by_id)
+
+    def _may_serve(provider: ModelProviderConfig, cat: str) -> bool:
+        """Return whether automatic selection may give *cat* to *provider*."""
+        return (
+            cat in provider.capabilities
+            and _provider_supports_category(provider, cat)
+            # A feature whose local provider was deleted stays local (#1216).
+            and not (cat in kept_local and provider.deployment == "cloud")
+        )
 
     for cat in MODEL_CATEGORIES:
         if cat in category_provider or cat in OPT_IN_CATEGORIES:
             continue
         # Without an embedding feature of its own, embeddings ride along with
         # the chat provider when it can serve them (legacy behaviour).
-        if cat == "embedding" and "chat" in category_provider:
-            chat_provider = category_provider["chat"]
-            if "embedding" in chat_provider.capabilities and (
-                _provider_supports_category(chat_provider, "embedding")
-            ):
-                category_provider[cat] = chat_provider
-                continue
+        if (
+            cat == "embedding"
+            and "chat" in category_provider
+            and _may_serve(category_provider["chat"], cat)
+        ):
+            category_provider[cat] = category_provider["chat"]
+            continue
         for provider in providers_by_id.values():
-            if cat in provider.capabilities and _provider_supports_category(
-                provider, cat
-            ):
+            if _may_serve(provider, cat):
                 category_provider[cat] = provider
                 break
 
     if warn:
         _warn_unserved_opt_in(features, category_provider, providers_by_id)
-        for feature, cat, pinned in demoted:
-            replacement = category_provider.get(cat)
-            LOGGER.warning(
-                "Feature '%s' is assigned model provider '%s' (%s), which has "
-                "no %s support; %s. Reassign the feature to a provider that "
-                "supports %s to silence this.",
-                feature.feature_type,
-                pinned.name,
-                pinned.provider_type,
-                cat,
-                f"using '{replacement.name}' instead"
-                if replacement
-                else "it runs on the Conversation model instead"
-                if cat in OPT_IN_CATEGORIES
-                else "no configured provider can serve it either",
-                cat,
-            )
+        _warn_moved_features(demoted, dangling, category_provider, kept_local)
+        _warn_deleted_fallbacks(features, providers_by_id)
 
     return category_provider
 
@@ -1176,6 +1345,68 @@ def build_model_deployments(
     return {cat: p.deployment for cat, p in category_provider.items()}
 
 
+# Model-name families of the cloud types, whose model names are their own.
+# Ollama and OpenAI-compatible servers may serve any name, so they have none.
+_CLOUD_MODEL_PREFIXES: dict[str, tuple[str, ...]] = {
+    "openai": ("gpt-", "chatgpt-", "o1", "o3", "o4"),
+    "gemini": ("gemini-", "models/gemini-"),
+    "anthropic": ("claude-",),
+}
+
+
+@cache
+def _offered_models(provider_type: str) -> frozenset[str]:
+    """Return every model name offered for *provider_type*, lowercased."""
+    offered: set[str] = set()
+    for spec in MODEL_CATEGORY_SPECS.values():
+        providers = spec.get("providers", {})
+        if isinstance(providers, Mapping):
+            offered.update(str(m).lower() for m in providers.get(provider_type) or [])
+    return frozenset(offered)
+
+
+def _is_ollama_style(name: str) -> bool:
+    """
+    Return True for a name that reads as an Ollama model.
+
+    Ollama's model picker saves names with their tag ("qwen3.8:latest"), and
+    the Ollama lists offer the rest ("gpt-oss"). A colon also marks an OpenAI
+    fine-tune ("ft:..."), which is caught here on purpose: a fine-tune belongs
+    to one account, and a dangling pin cannot say which (#1022).
+    """
+    return ":" in name or name in _offered_models("ollama")
+
+
+def _model_name_fits(name: object, provider_type: str) -> bool:
+    """
+    Return True when *name* can be a model of *provider_type* (#1118).
+
+    Used only for a pin whose provider was deleted, whose type is unknown:
+    - a name offered for the type always fits;
+    - a cloud type takes a name of its own family, never an Ollama-style one;
+    - Ollama takes a tagged name, or any name no cloud type offers or names;
+    - an OpenAI-compatible server (or another open type) takes any name but
+      an Ollama-style one, so two proxies serving one custom name keep it.
+    A missing or empty name fits nothing, and the recommended model is used.
+    """
+    if not isinstance(name, str) or not name.strip():
+        return False
+    lowered = name.strip().lower()
+    if lowered in _offered_models(provider_type):
+        return True
+    own = _CLOUD_MODEL_PREFIXES.get(provider_type)
+    if own is not None:
+        return lowered.startswith(own) and not _is_ollama_style(lowered)
+    if provider_type == "ollama":
+        if ":" in lowered:
+            return True
+        cloud_prefixes = tuple(p for ps in _CLOUD_MODEL_PREFIXES.values() for p in ps)
+        return not lowered.startswith(cloud_prefixes) and not any(
+            lowered in _offered_models(other) for other in _CLOUD_MODEL_PREFIXES
+        )
+    return not _is_ollama_style(lowered)
+
+
 def _model_for_resolved_provider(
     feature: FeatureConfig,
     provider: ModelProviderConfig,
@@ -1190,19 +1421,105 @@ def _model_for_resolved_provider(
     does not exist (a Gemini embedding name handed to OpenAI, which then 404s
     on every call while setup still reports healthy). Dropping it lets the
     recommended model for this provider type stand in. Temperature and the
-    Ollama tuning keys are provider-agnostic and stay.
+    Ollama tuning keys are provider-agnostic and stay. When the pinned
+    provider was deleted, the name is kept only if _model_name_fits says it
+    can be a model of the provider the feature moved to.
     """
     pin = feature.model_provider_id
-    # A pin naming a provider that no longer exists is not evidence the model
-    # name belongs to someone else - nothing repairs a dangling pin, so
-    # dropping the name there would quietly replace a model the user chose.
-    if not pin or pin == provider.entry_id or pin not in providers_by_id:
+    if not pin or pin == provider.entry_id:
+        return feature.model
+    # A pin naming a provider that no longer exists does not say what type it
+    # was, so the name is judged by itself (#1118): kept when it can be this
+    # provider's model, so a user's custom name survives, and dropped when it
+    # plainly belongs to another type (a Gemini name sent to OpenAI fails
+    # every request).
+    if pin not in providers_by_id and _model_name_fits(
+        feature.model.get(CONF_FEATURE_MODEL_NAME), provider.provider_type
+    ):
         return feature.model
     return {
         key: value
         for key, value in feature.model.items()
         if key != CONF_FEATURE_MODEL_NAME
     }
+
+
+def resolved_feature_models(
+    features: Mapping[str, FeatureConfig],
+    providers: Mapping[str, ModelProviderConfig],
+) -> list[tuple[FeatureConfig, str, ModelProviderConfig, object]]:
+    """
+    Return (feature, category, provider, model name) as the runtime pairs them.
+
+    The same resolution resolve_runtime_options applies, so a check of what a
+    feature runs (#1110) follows a dropped or dangling pin the way the model
+    calls do. The model name is None when the recommended model stands in.
+    """
+    providers_by_id = dict(providers)
+    paired: list[tuple[FeatureConfig, str, ModelProviderConfig, object]] = []
+    for cat, provider in _resolve_category_providers(features, providers_by_id).items():
+        for feature in features.values():
+            if FEATURE_CATEGORY_MAP.get(feature.feature_type) != cat:
+                continue
+            model = _model_for_resolved_provider(feature, provider, providers_by_id)
+            paired.append((feature, cat, provider, model.get(CONF_FEATURE_MODEL_NAME)))
+    return paired
+
+
+def unnamed_ollama_categories(entry: ConfigEntry) -> set[str]:
+    """
+    Return the categories that run an Ollama default for want of a saved name.
+
+    A feature saved with no model name, one whose name was dropped because it
+    moved to another provider, or a category with no feature at all (#1107).
+    """
+    options = _options_for(entry)
+    providers = resolve_model_provider_configs(entry, options)
+    features = resolve_feature_configs(entry, providers, options)
+    unnamed = {
+        cat
+        for cat, provider in _resolve_category_providers(
+            features, dict(providers)
+        ).items()
+        if provider.provider_type == "ollama"
+    }
+    featured: set[str] = set()
+    for _feature, cat, _provider, model in resolved_feature_models(features, providers):
+        featured.add(cat)
+        if model:
+            unnamed.discard(cat)
+    return {
+        cat
+        for cat in unnamed
+        if cat in featured or not options.get(_model_key_for(cat, "ollama") or "")
+    }
+
+
+def configured_sentinel_model(entry: ConfigEntry) -> str:
+    """
+    Return what identifies the model Sentinel is set to run on (#1173).
+
+    The Sentinel Model feature's provider and model, else Conversation's. From
+    the saved settings alone, so a provider being down does not change it.
+    """
+    options = _options_for(entry)
+    providers = resolve_model_provider_configs(entry, options)
+    features = resolve_feature_configs(entry, providers, options)
+    configured = {
+        cat: f"{provider.entry_id}|{model or ''}"
+        for _feature, cat, provider, model in resolved_feature_models(
+            features, providers
+        )
+    }
+    return configured.get("sentinel") or configured.get("chat") or ""
+
+
+def held_local_features(entry: ConfigEntry) -> dict[str, FeatureConfig]:
+    """Return features_held_local for *entry*, from its saved settings alone."""
+    options = _options_for(entry)
+    providers = resolve_model_provider_configs(entry, options)
+    features = resolve_feature_configs(entry, providers, options)
+    return features_held_local(features, providers)
 
 
 def resolve_runtime_options(entry: ConfigEntry) -> dict[str, Any]:
@@ -1299,8 +1616,22 @@ def resolve_fallback_chains(
     leaving out another account or server of the head's type (#970).
     """
     features = resolve_feature_configs(entry, providers, options)
+    return fallback_chains_for(features, providers)
+
+
+def fallback_chains_for(
+    features: Mapping[str, FeatureConfig],
+    providers: Mapping[str, ModelProviderConfig],
+) -> dict[str, list[ModelProviderConfig]]:
+    """
+    Return the chains resolve_fallback_chains builds, from resolved configs.
+
+    For a caller that already holds features and providers, such as the
+    retired-model check (#1113), which must see the fallbacks setup builds.
+    """
     providers_by_id = dict(providers)
     category_provider = _resolve_category_providers(features, providers_by_id)
+    kept_local = _kept_local(features, providers_by_id)
 
     chains: dict[str, list[ModelProviderConfig]] = {}
 
@@ -1333,10 +1664,54 @@ def resolve_fallback_chains(
             and cat in provider.capabilities
             and _provider_supports_category(provider, cat)
             and not _another_account_of(provider, head)
+            # Moved to another local provider after its own was deleted: no
+            # cloud provider behind it either (#1216).
+            and not (cat in kept_local and provider.deployment == "cloud")
         )
         chains[cat] = chain
 
     return chains
+
+
+def features_held_local(
+    features: Mapping[str, FeatureConfig],
+    providers: Mapping[str, ModelProviderConfig],
+) -> dict[str, FeatureConfig]:
+    """
+    Return {category: feature} for features that run nothing to stay local.
+
+    The feature's local provider was deleted and the only way left to run it
+    is a cloud provider the user did not choose for it (#1216): a capable
+    cloud provider for automatic selection, or, for the Sentinel Model, a
+    Conversation model that is or can fall back to a cloud one. Setup builds
+    no model for these and raises a Repairs issue naming them.
+
+    A category nothing at all can serve is not listed: there is nowhere it
+    could have moved to.
+    """
+    providers_by_id = dict(providers)
+    category_provider = _resolve_category_providers(features, providers_by_id)
+    kept_local = _kept_local(features, providers_by_id)
+    held: dict[str, FeatureConfig] = {}
+    for cat, feature in kept_local.items():
+        if cat in category_provider or cat in OPT_IN_CATEGORIES:
+            continue
+        if any(
+            provider.deployment == "cloud"
+            and cat in provider.capabilities
+            and _provider_supports_category(provider, cat)
+            for provider in providers_by_id.values()
+        ):
+            held[cat] = feature
+    # Sentinel is never filled by automatic selection: without a provider of
+    # its own it runs on the Conversation model, and through that model's
+    # fallbacks, which is the same move when any of them is a cloud one.
+    sentinel = kept_local.get("sentinel")
+    if sentinel is not None and "sentinel" not in category_provider:
+        chat_chain = fallback_chains_for(features, providers).get("chat", [])
+        if "chat" in held or any(p.deployment == "cloud" for p in chat_chain):
+            held["sentinel"] = sentinel
+    return held
 
 
 def split_embedding_chain(

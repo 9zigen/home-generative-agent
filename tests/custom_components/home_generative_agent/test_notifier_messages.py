@@ -1,6 +1,8 @@
 # ruff: noqa: S101
 """Tests for the localized Sentinel notification-chrome messages."""
 
+import re
+from pathlib import Path
 from string import Formatter
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +25,7 @@ from custom_components.home_generative_agent.sentinel.notifier_messages import (
 # without adding it here (and without it existing in the English template).
 _DUMMY_KWARGS: dict[str, Any] = {
     "appliance": "Washer",
+    "plugs": "Drier",
     "note": "Likely from heating, 2 °C outside.",
     "demand": "heating",
     "outdoor": ", 2 °C outside",
@@ -66,6 +69,27 @@ _DUMMY_KWARGS: dict[str, Any] = {
     "name": "Washer",
     "age": "about 3 days",
     "listed": "Camera (30 min)",
+    "days": 3,
+    "ids": "switch.z2m_bridge_permit_join",
+    "handler": "hue",
+    "source": "zeroconf",
+    "text": "New administrator account: alice",
+    "parts": "lock.front_door to Alexa",
+    "holds": "",
+    "group": "cover.all_covers",
+    "relay": "switch.garage_relay",
+    "members": "cover.garage_door",
+    "agents": "conversation.home_assistant",
+    "assistant": "Alexa",
+    "label": "no security",
+    "subject": "Your router",
+    "how": "has UPnP turned on in its settings",
+    "sentence": "Your router has UPnP on.",
+    "mappings": "3 port mappings are currently open through UPnP.",
+    "total": "3 mappings",
+    "current": "3.2 GB",
+    "usual": "800 MB",
+    "times": "4.0",
 }
 
 
@@ -222,10 +246,26 @@ _CALL_SITE_KWARGS: dict[str, set[str]] = {
     "batch_more": {"count"},
     "also_line": {"names"},
     "canary_would_run": {"actions", "targets"},
+    "action_ran": {"actions", "targets"},
+    "action_tried": {"actions", "targets"},
+    "action_unconfirmed": {"actions", "targets"},
+    "undo_done": {"targets"},
+    "execute_done": {"actions", "targets"},
+    "execute_unconfirmed": {"actions", "targets"},
+    "execute_failed": {"actions", "targets"},
+    "execute_needs_you": {"actions", "targets"},
+    "execute_unavailable": {"targets"},
+    "execute_no_longer_due": {"targets"},
+    "execute_not_run": {"actions", "targets"},
+    "execute_presence_unknown": {"targets"},
+    "line_away": {"targets", "minutes"},
+    "undo_failed": {"targets"},
     "also_more": {"count"},
     "digest_message": {"count", "plural", "sev_summary"},
     "snooze_confirm_message": {"friendly"},
     "body_appliance_power": {"appliance", "power", "duration", "threshold"},
+    "body_plug_on_while_away": {"plugs", "minutes"},
+    "body_plugs_on_while_away": {"plugs", "minutes"},
     "body_appliance_power_explained": {
         "appliance",
         "power",
@@ -262,6 +302,103 @@ _CALL_SITE_KWARGS: dict[str, set[str]] = {
     "summary_security_devices_one": {"count", "minutes", "listed"},
     "summary_security_devices_few": {"count", "minutes", "listed"},
     "summary_security_devices_many": {"count", "minutes", "listed"},
+    "summary_network_guest_network_idle_one": {"days"},
+    "summary_network_guest_network_idle_few": {"days"},
+    "summary_network_guest_network_idle_many": {"days"},
+    "summary_zigbee_permit_join_open": {"ids"},
+    "summary_zigbee_permit_join_open_away": {"ids"},
+    "summary_addons_exposed_one": {"count", "listed"},
+    "summary_addons_exposed_few": {"count", "listed"},
+    "summary_addons_exposed_many": {"count", "listed"},
+    "summary_addons_unprotected_one": {"count", "listed"},
+    "summary_addons_unprotected_few": {"count", "listed"},
+    "summary_addons_unprotected_many": {"count", "listed"},
+    "summary_tokens_stale_one": {"count", "age", "listed"},
+    "summary_tokens_stale_few": {"count", "age", "listed"},
+    "summary_tokens_stale_many": {"count", "age", "listed"},
+    "summary_webhooks_public_one": {"count", "listed"},
+    "summary_webhooks_public_few": {"count", "listed"},
+    "summary_webhooks_public_many": {"count", "listed"},
+    "summary_router_updates_one": {"count", "listed"},
+    "summary_router_updates_few": {"count", "listed"},
+    "summary_router_updates_many": {"count", "listed"},
+    "summary_radio_updates_one": {"count", "listed"},
+    "summary_radio_updates_few": {"count", "listed"},
+    "summary_radio_updates_many": {"count", "listed"},
+    "summary_discovered_devices_one": {"count", "listed"},
+    "summary_discovered_devices_few": {"count", "listed"},
+    "summary_discovered_devices_many": {"count", "listed"},
+    "summary_guest_clients_one": {"count", "listed"},
+    "summary_guest_clients_few": {"count", "listed"},
+    "summary_guest_clients_many": {"count", "listed"},
+    "summary_item_days": {"name", "days"},
+    "summary_webhook_critical_item": {"name"},
+    "summary_discovered_item": {"name", "handler", "source"},
+    "summary_and_more_one": {"count"},
+    "summary_and_more_few": {"count"},
+    "summary_and_more_many": {"count"},
+    "summary_age_days_one": {"days"},
+    "summary_age_days_few": {"days"},
+    "summary_age_days_many": {"days"},
+    "summary_sentence": {"text"},
+    "summary_new_admins_one": {"listed"},
+    "summary_new_admins_few": {"listed"},
+    "summary_new_admins_many": {"listed"},
+    "summary_new_tokens_one": {"listed"},
+    "summary_new_tokens_few": {"listed"},
+    "summary_new_tokens_many": {"listed"},
+    "summary_unknown_devices_plain_one": {"listed"},
+    "summary_unknown_devices_plain_few": {"listed"},
+    "summary_unknown_devices_plain_many": {"listed"},
+    "summary_unknown_devices_away_one": {"listed"},
+    "summary_unknown_devices_away_few": {"listed"},
+    "summary_unknown_devices_away_many": {"listed"},
+    "summary_unknown_devices_night_one": {"listed"},
+    "summary_unknown_devices_night_few": {"listed"},
+    "summary_unknown_devices_night_many": {"listed"},
+    "summary_radio_new_devices_plain_one": {"listed"},
+    "summary_radio_new_devices_plain_few": {"listed"},
+    "summary_radio_new_devices_plain_many": {"listed"},
+    "summary_radio_new_devices_away_one": {"listed"},
+    "summary_radio_new_devices_away_few": {"listed"},
+    "summary_radio_new_devices_away_many": {"listed"},
+    "summary_zwave_class_item": {"label", "name"},
+    "summary_zwave_security_devices_one": {"listed"},
+    "summary_zwave_security_devices_few": {"listed"},
+    "summary_zwave_security_devices_many": {"listed"},
+    "summary_zwave_s0_devices_one": {"listed"},
+    "summary_zwave_s0_devices_few": {"listed"},
+    "summary_zwave_s0_devices_many": {"listed"},
+    "summary_upnp_router_named": {"names"},
+    "summary_upnp_enabled": {"how", "subject"},
+    "summary_upnp_enabled_with_mappings": {"mappings", "sentence"},
+    "summary_upnp_open_mappings_one": {"count"},
+    "summary_upnp_open_mappings_few": {"count"},
+    "summary_upnp_open_mappings_many": {"count"},
+    "summary_upnp_added_one": {"count"},
+    "summary_upnp_added_few": {"count"},
+    "summary_upnp_added_many": {"count"},
+    "summary_upnp_added_total_one": {"count", "total"},
+    "summary_upnp_added_total_few": {"count", "total"},
+    "summary_upnp_added_total_many": {"count", "total"},
+    "summary_upnp_mappings_one": {"count"},
+    "summary_upnp_mappings_few": {"count"},
+    "summary_upnp_mappings_many": {"count"},
+    "summary_usage_upload_ratio": {"current", "name", "times", "usual"},
+    "summary_usage_upload_zero": {"current", "name"},
+    "summary_usage_download_ratio": {"current", "name", "times", "usual"},
+    "summary_usage_download_zero": {"current", "name"},
+    "summary_sensitive_exposed_one": {"count", "holds", "parts"},
+    "summary_sensitive_exposed_few": {"count", "holds", "parts"},
+    "summary_sensitive_exposed_many": {"count", "holds", "parts"},
+    "summary_sensitive_part_plain": {"assistant", "ids"},
+    "summary_sensitive_part_no_pin": {"assistant", "ids"},
+    "summary_sensitive_part_outside_one": {"agents", "assistant", "ids"},
+    "summary_sensitive_part_outside_few": {"agents", "assistant", "ids"},
+    "summary_sensitive_part_outside_many": {"agents", "assistant", "ids"},
+    "summary_sensitive_part_unverified": {"assistant", "ids"},
+    "summary_sensitive_group_holds": {"group", "members"},
+    "summary_sensitive_relay_moves": {"members", "relay"},
 }
 
 
@@ -342,3 +479,47 @@ def test_notif_language_resolves_base_language_and_falls_back() -> None:
     assert notif_language(_fake_hass("cs")) == "cs"
     assert notif_language(_fake_hass("cs-CZ")) == "cs"
     assert notif_language(_fake_hass("de")) == "en"
+
+
+def test_the_low_side_threshold_label_is_translated():
+    """Each language that names the high side names the low side (#958)."""
+    key = "type_sensor_threshold_condition_below"
+    assert notif_msg(_fake_hass("en"), key) == "Sensor below threshold"
+    assert notif_msg(_fake_hass("cs"), key) == "Senzor klesl pod práh"
+    assert notif_msg(_fake_hass("zh-Hans"), key) == "传感器低于阈值"
+
+
+def test_every_built_in_rule_type_has_a_curated_label():
+    """A built-in rule without a label shows its English slug in every language (#965)."""
+    from custom_components.home_generative_agent.sentinel import (  # noqa: PLC0415
+        rules as rules_pkg,
+    )
+
+    rule_ids = set()
+    for path in Path(rules_pkg.__file__).parent.glob("*.py"):
+        rule_ids.update(re.findall(r'rule_id\s*=\s*"([a-z0-9_]+)"', path.read_text()))
+    assert len(rule_ids) > 30
+    assert sorted(rule_ids - set(_KNOWN_TYPE_LABEL_KEYS)) == []
+
+
+_BUTTON_KEYS = (
+    "action_confirm",
+    "action_cancel",
+    "action_trust_device",
+    "action_ask_agent",
+    "action_arm_alarm",
+    "action_execute",
+    "action_undo",
+    "action_false_alarm",
+    "action_snooze_24h",
+    "action_snooze_always",
+)
+
+
+@pytest.mark.parametrize("language", ["cs", "zh"])
+def test_button_titles_are_translated(language: str):
+    english = _MESSAGES[_DEFAULT_LANGUAGE]
+    table = _MESSAGES[language]
+    for key in _BUTTON_KEYS:
+        assert table[key], key
+        assert table[key] != english[key], key

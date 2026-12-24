@@ -33,7 +33,7 @@ PYTHONPATH=$(pwd) hga/bin/pytest -k "test_name_pattern"
 
 `make lint` fails if `requirements_runtime_manifest.txt` is out of date with `manifest.json`.
 
-`requirements/test.txt` pins Home Assistant, the matching `pytest-homeassistant`, and every package HA itself pins at that version. `python3 scripts/check_ha_versions.py pins` checks them (CI runs it on every PR) and names the versions to bump to; `... latest` checks the newest HA release, betas included. Bump `homeassistant` and the plugin together, never one alone.
+`requirements/test.txt` pins Home Assistant, the matching `pytest-homeassistant`, and every package HA itself pins at that version. `python3 scripts/check_ha_versions.py pins` checks them (CI runs it on every PR) and names the versions to bump to; `... latest` checks the newest HA release, betas included. Bump `homeassistant` and the plugin together, never one alone. Test installs (`make testdeps`, CI) run under the pinned HA's `package_constraints.txt`, written by `... constraints <file>`, so packages HA pins but `test.txt` leaves open can't float past HA's version.
 
 ## Dependency Workflow
 
@@ -88,7 +88,7 @@ entry turns out to be user-visible, move it to an issue and delete the entry.
 - **`sentinel/`** — Anomaly detection engine: rules evaluation, LLM-based triage & discovery, baseline statistics, notifications, audit trail
 - **`snapshot/`** — Authoritative JSON representation of home state (entities + derived context + camera activity); consumed by Sentinel and explain flows
 - **`explain/`** — LLM-backed explanation generation and discovery prompt templates
-- **`core/`** — Video analysis, DB utilities, schema migrations, face recognition helpers, config subentry resolution, config-entry lifecycle helpers (startup-deferred engine start and camera discovery), shared OpenAI audio-client runtime for the STT/TTS platforms (`openai_endpoint.py`), the OpenAI chat client that never replays reasoning items (`openai_client.py`)
+- **`core/`** — Video analysis, DB utilities, schema migrations, face recognition helpers, config subentry resolution, config-entry lifecycle helpers (startup-deferred engine start and camera discovery), shared OpenAI audio-client runtime for the STT/TTS platforms (`openai_endpoint.py`), the OpenAI chat client that never replays reasoning items and the OpenAI-compatible one that tells the stream about reasoning (`openai_client.py`)
 - **`flows/`** — Home Assistant config flow subentries (model providers, features, database, STT, TTS, Sentinel); `openai_compatible_endpoint.py` holds the credential steps the STT and TTS flows share
 - **`notify/`** — Mobile push + persistent notification dispatch with snooze/action buttons
 

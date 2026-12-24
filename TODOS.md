@@ -2,39 +2,15 @@
 
 ## Agent
 
-### A timer that carries a PIN-approved command can be changed without the PIN
+### Naming this agent in the LLM context moves delayed commands onto it
 
-**What:** After the PIN approves a timer's `conversation_command` (#1087), `HassDecreaseTimer`, `HassUnpauseTimer`, `HassCancelTimer` and `HassCancelAllTimers` still pass the gate: they are in `READ_ONLY_INTENTS` (`agent/helpers.py`). A later turn can bring the approved command forward to a time the user did not approve (decrease, unpause), or drop a protective one ("lock the front door in 10 minutes") without asking.
+**What:** The delayed-command hold (#1087) assumes Home Assistant runs a timer's `conversation_command` (and 2026.12's `intent__schedule_command`) on its own agent, past this gate, because `LLMContext` (`conversation.py`, `_async_handle_message`) sets no `agent_id`. Setting one makes HA 2026.12 offer `intent__schedule_command` and run the command on this agent, in a new conversation with nobody to answer a second PIN prompt, so the approved command would be parked and never run. `command_sets_its_own_delay` (`agent/helpers.py`, #1099) reads the command on HA's own agent for the same reason.
 
-**Why:** Claude adversarial pass, pass 3 of the #1087 review (2026-11-26). Lindo chose to show the delay in the PIN line in #1087 and leave this as a follow-up. Related coupling from the same review: the hold assumes the command runs past this gate because `LLMContext` (`conversation.py`, `_async_handle_message`) sets no `agent_id`. Setting one makes HA 2026.12 offer `intent__schedule_command` and run the command on this agent, in a new conversation with nobody to answer a second PIN prompt, so the approved command would be parked and never run.
+**Why:** Claude adversarial pass, pass 3 of the #1087 review (2026-11-26). The other half of that finding, that `HassDecreaseTimer`, `HassUnpauseTimer`, `HassCancelTimer` and `HassCancelAllTimers` could change an approved command without the PIN, does not happen: HA's timer matcher skips timers that carry a command (2026.8.0 to 2026.12.0b2, checked 2026-11-29). `test_timer_intents_cannot_reach_a_command_timer` (`test_timer_command_pin_gate.py`) pins that; if it ever fails, hold those intents in `_is_critical_action` when a targeted timer carries a command.
 
-**How to apply:** In `_is_critical_action`, for those four intents, find the targeted timers through HA's `TimerManager` (`hass.data[TIMER_DATA]`, matched by device id and name as `_find_timer` does) and hold when any carries a `conversation_command`. Before anyone sets `agent_id`, decide how a delayed command that comes back to this agent is handled (carry the approval with it, or refuse it).
+**How to apply:** Before anyone sets `agent_id`, decide how a delayed command that comes back to this agent is handled (carry the approval with it, or refuse it), and update `command_sets_its_own_delay` to read the command as this agent will. `test_agent_llm_context_names_no_agent` trips on the change.
 
 **Effort:** M
-**Priority:** P2
-**Depends on:** None
-
-### An always-included short name is not checked against exclusions after the lookup
-
-**What:** `_append_included_tools` (`agent/graph.py`) runs `is_tool_excluded` on the stored name only. A stored `HassTurnOff` with `intent__HassTurnOff` excluded skips that tool only because the live tool list and the fallback set were stripped of exclusions earlier; the fetched tool's own name is never checked. The other force-injection site checks the fetched name.
-
-**Why:** Claude adversarial pass, review of the #950 inclusion labels (2026-11-21). Predates that change. Not shown to be reachable: whether every source `_get_tool_by_name` reads is always filtered was not traced. The function's docstring says the exclusion must not depend on an optional filter.
-
-**How to apply:** After the fetch, `continue` when `is_tool_excluded(fetched["name"], excluded_names.get(api_id, ()))`; add a test with `live_tool_ids=None` and an unfiltered fallback set.
-
-**Effort:** S
-**Priority:** P2
-**Depends on:** None
-
-### An always-included short name ticked beside its renamed tool fetches that tool twice
-
-**What:** `_append_included_tools` (`agent/graph.py`) records what it bound under the stored name (`bound.add((api_id, name))`), not the fetched tool's name. With `HassTurnOff` and `intent__HassTurnOff` both ticked, `intent__HassTurnOff` is fetched and appended twice and the later dedupe in `_format_and_dedupe_tools` drops the copy.
-
-**Why:** Claude adversarial pass, review of the #950 inclusion labels (2026-11-21). Not caused by that change and harmless today: one extra store read per turn, no duplicate reaches the model.
-
-**How to apply:** Record `(fetched["api_id"], fetched["name"])` in `bound` and `bound_api_by_name` as well, and add a test with both names ticked that counts the candidates.
-
-**Effort:** S
 **Priority:** P3
 **Depends on:** None
 
@@ -63,6 +39,30 @@
 **How to apply:** (1) Mark read-only tools by their `read_only` annotation or tool kind and leave them out of the any/all choice. (2) Pass the graph's decision to conversation.py on the config, as `pin_reply` is, instead of re-reading the store. (3) Treat `response_type == "error"` as failed in `_result_succeeded` once a returning handler is found. (4) Make the write idempotent per call, or have the timeout result say the automation may have been added.
 
 **Effort:** S each
+**Priority:** P3
+**Depends on:** None
+
+### Claude's thinking blocks are dropped between the requests of a tool loop
+
+**What:** `_call_model` (`agent/graph.py`, after `_invoke_chat_model_with_schema_recovery`) keeps only the reply's text and tool calls: `AIMessage(content=extract_final(...), tool_calls=...)`. A Claude reply's `thinking` and `redacted_thinking` blocks, with their signatures, are never saved, so the request carrying the tool result does not send them back. Anthropic accepts that (dropping all of a turn's thinking blocks is no error, dropping some is a 400) but Claude reasons again from scratch after every tool result. That already held for Opus 4.7 and Sonnet 4.6 with thinking On; since #1109 it holds by default, since Claude 5 models think unless told not to.
+
+**Why:** Codex adversarial pass, review of #1109 (2026-12-22); Codex called it a 400, Anthropic's "Thinking with tool use" page says it is not. Quality and token cost, not a failure.
+
+**How to apply:** Keep the raw AIMessage (content blocks included) in graph state and derive the displayed and streamed text separately. Then every non-Anthropic model needs those blocks removed before it is called: langchain-ollama raises on a `thinking` block ("Unsupported message content type") and langchain-google-genai sends its signature to Gemini as a thought signature. `adapt_system_message_for_model` (`core/prompt_cache.py`) runs per fallback member and for a single model, so the removal belongs there. Also check the streamed-vs-final comparison (#628) and summarization, which reads `_message_text`.
+
+**Effort:** M
+**Priority:** P3
+**Depends on:** None
+
+### A Sentinel without its own model takes the chat model's thinking
+
+**What:** With no Sentinel Model feature, `sentinel_llm = chat_model` (`__init__.py`), so triage, discovery and explanations run with the chat feature's thinking setting. On `claude-haiku-5-5` with thinking left at Default they think, where `claude-haiku-4-5` did not, and a slow triage hits its 10 s limit and lets the alert through. A Sentinel Model feature on Haiku 5.5 sends thinking off (#1109).
+
+**Why:** Codex adversarial pass, review of #1109 (2026-12-22). Low: triage fails open, #1188 raises a Repairs notice when it keeps failing, and chat thinking set to Off turns it off.
+
+**How to apply:** When Sentinel borrows the chat chain, apply `thinking_off_configurable(<member's model>)` to each Anthropic member. `FallbackChatModel.with_config` merges one config into every member, so it needs a per-member variant that knows each member's model name (sending `disabled` to Sonnet 5.6 is a 400).
+
+**Effort:** S
 **Priority:** P3
 **Depends on:** None
 
@@ -196,20 +196,6 @@
 
 **Effort:** S
 **Priority:** P3
-**Depends on:** None
-
----
-
-### PIN confirmation test gaps left after PR #769
-
-**What:** The second review pass's testing specialist named five gaps, each with a stub; the third pass's fix cycle closed two (a wrong PIN now spends the message, pinned by `test_a_wrong_pin_uses_up_the_message`; mixed single-digit and whole-number rows are in the `pin_in_text` table). Three remain: (1) one PIN message installing two held automations (no automation test keeps one `PinReply` across confirmations, so moving the spend off the automation path stays green); (2) a test sending confirmations through `graph._run_langchain_tool` inside a runnable, which checks that `PinReply` and `pending_actions` keep their identity through LangChain's config handling (verified by a scratch probe in the review, not by a test); (3) a caller with no `thread_id` confirming by id and without one.
-
-**Why:** Full review of PR #769 (2026-10-14). The maintainer chose to defer the test gaps.
-
-**How to apply:** Add the three tests to `tests/custom_components/home_generative_agent/test_pin_reply_binding.py` and `test_add_automation_pin.py` from the stubs in the review; mutation-check each against the behavior it pins.
-
-**Effort:** S
-**Priority:** P2
 **Depends on:** None
 
 ---
@@ -439,18 +425,6 @@
 
 **Effort:** S
 **Priority:** P3
-**Depends on:** v3.26.0
-
----
-
-### Alarm carve-out is asymmetric between direct calls and automations
-
-**What:** `_is_critical_action` (graph.py) short-circuits `alarm_control_panel` to False — panels enforce their own code, not the critical-action PIN. The automation screen calls the shared `matches_critical_rule` directly and has no such carve-out, so a user who adds an `alarm_control_panel` rule to `critical_actions` gets an automation containing `alarm_disarm` gated while the direct disarm command is not.
-
-**Why:** No effect on default installs (`RECOMMENDED_CRITICAL_ACTIONS` contains no alarm rule) and the asymmetry errs toward gating, which is the safe direction. But the rationale for the direct-call carve-out is weaker inside an automation, where the alarm code is embedded in the YAML and never re-entered by a human — arguably automations *should* be gated and the asymmetry is correct. Needs a deliberate decision rather than being an accident of where the carve-out sits.
-
-**Effort:** S
-**Priority:** P4
 **Depends on:** v3.26.0
 
 ---
@@ -691,33 +665,6 @@ v3.41.1 rather than deferred; see the TODO above.
 
 ---
 
-### Streaming path skips the post-processing the ainvoke path applies
-
-**What:** `_async_run_invoke` runs the final text through `_fix_entity_ids_in_text`, and through `_maybe_fix_dashboard_entities` + `_convert_schema_json_to_yaml` when `schema_first_yaml` is on. `_async_run_astream` applies none of these — the deltas go to `chat_log` raw.
-
-**Why:** The two paths return different text for the same model output, so entity-ID repair and YAML conversion are silently unavailable to every streaming user. Noted while fixing #628 (the same streamed-vs-state divergence, from the other direction).
-
-**How to apply:** Post-processing cannot run per-delta without breaking incremental rendering. Either apply it to the committed `AssistantContent` after the stream flushes (and accept one corrected re-commit), or move the repair upstream into `_call_model` so both paths inherit it — the latter also keeps the graph-state and streamed copies identical.
-
-**Effort:** M
-**Priority:** P2
-
----
-
-### Integration tests for streaming conversation path (HA fixture level)
-
-**What:** Add four HA-fixture-level integration tests using a real (mocked) LangGraph + HA conversation entity: (1) single-turn text-only streaming, (2) multi-turn with tool calls, (3) PIN flow multi-turn with confirmation, (4) `schema_first_yaml=True` fallback fires `ainvoke` path correctly.
-
-**Why:** Current test coverage (58%) is dominated by pure-function unit tests. The `HGAConversationEntity` integration methods (`_async_run_astream`, `_async_handle_message`, `_async_render_system_prompt`, `_async_init_llm_apis`) have zero unit test coverage. These tests were listed as required in the streaming design plan but deferred at ship time. Accepted risk per user override.
-
-**How to apply:** Use the existing `test_conversation.py` integration test harness as a model. Create `tests/custom_components/home_generative_agent/test_conversation_stream_integration.py`. Mock `app.astream_events` to return a controlled sequence of events, verify delta sequence delivered to HA ChatLog.
-
-**Effort:** M
-**Priority:** P2
-**Depends on:** feat/streaming-chatlog
-
----
-
 ### An intent script named like another tool holds that tool
 
 **What:** `intent_script_handlers` (`agent/indirect_pin.py`) compares every `__`-suffix of a tool name with every intent script's name and slug, so an intent script named like an action (`turn_on`) whose own action is critical holds every `<domain>__turn_on` tool call too.
@@ -847,19 +794,6 @@ v3.41.1 rather than deferred; see the TODO above.
 **Effort:** S
 **Priority:** P3
 **Depends on:** None
-
----
-
-### A failed summarization request fails a turn that was already answered
-
-**What:** `_summarize_and_remove_messages` (`agent/graph.py`) does not catch the `HomeAssistantError` that `_invoke_model` raises on a timeout or provider error. The node runs after the chat model has answered, so the turn fails anyway, and every later turn past the context limit retries and fails the same way. An empty reply is handled (#1048: the earlier summary is kept); a raised error is not.
-
-**Why:** Found by the review of the #1048 fix. It was there before that change and is left out of it to keep the fix small.
-
-**How to apply:** Catch the error in the node, log it, and return the earlier summary. Decide whether the messages are removed (history stays bounded, those turns are lost) or kept for a bounded number of retries.
-
-**Effort:** S
-**Priority:** P2
 
 ---
 
@@ -1118,6 +1052,18 @@ Also: `_anomaly_type_for_state` attributes every image-entity wake-up to `unknow
 
 ---
 
+### A wall clock set back leaves a stored home time ahead of the plug rule
+
+**What:** `PlugOnWhileAwayRule.note_home` clamps a new home time to `dt_util.utcnow()` (#789, PR #1072), but a `_home_seen_at` already stored stays ahead of the clock if the wall clock is then set back (NTP on a box without a real-time clock). `_known_empty` returns False while the snapshot's `now <= _home_seen_at`, so the rule reports nothing, with nothing logged, until real time passes it; a trip seeded there can also start in the future.
+
+**Why:** Claude adversarial pass, pass 3 of the #1072 review (2026-12-05). Left at the 3-cycle review cap; needs a clock step of minutes or more after someone came home.
+
+**How to apply:** In `_known_empty`, treat `_home_seen_at > now + slack` (a few minutes, wider than the snapshot-before-event race) as a clock step: reset it to `now`, log once at debug. Test with a monkeypatched `utcnow` and a later snapshot clock set back.
+
+**Effort:** S
+**Priority:** P3
+**Depends on:** None
+
 ## Sentinel Network Audit
 
 ### Network security plan steps 7–11 (router adapters, redaction, audit tool)
@@ -1280,16 +1226,136 @@ Since step 6 this also covers `radio_new_device_joined`, and since step 7 `netwo
 
 ---
 
-### An automatic action is judged on the run's snapshot, which can be minutes old
+### A new rule that builds an action must re-read its condition before the call
 
-**What:** A Sentinel run dispatches its findings one after another with one `snapshot` and one `now` (`sentinel/engine.py`, the dispatch loop in `_run_once`). Earlier findings in the run can each wait on triage, an explanation and the notifier. A later finding that carries an action is then approved by `evaluate_canary` on a condition, and a data-quality age, read when the run began. Only the action's targets are re-read live (`_unavailable_targets`, `_not_callable_now`). The autonomy level is no longer part of this: it is read with no wait before the gate and again before each call.
+**What:** A Sentinel run dispatches its findings one after another with one `snapshot` and one `now`, and earlier findings can each wait on triage, an explanation and the notifier. `SentinelEngine._no_longer_due` (`sentinel/engine.py`) therefore reads a finding's condition again from live state right before its action runs, and it knows one rule: `plug_on_while_away` (everyone still away, every person's location known). A finding of any other type is approved on the run's snapshot alone; only its targets are re-read live (`_unavailable_targets`, `_not_callable_now`).
 
-**Why:** Claude adversarial pass on the #789 gate rework, 2026-11-22. Latent: automatic actions are forced off and no rule builds an action. It replaces the entry "Autonomy level is captured before the triage await", whose level half that PR closed.
+**Why:** Claude adversarial pass on the #789 gate rework, 2026-11-22, closed for the plug rule in #789 step 4. Latent for other rules: none builds an action today.
 
-**How to apply:** Dispatch findings that carry actions before the others, or have the rule that builds an action re-check its condition against live state right before `_auto_execute` (the plug rule can re-read presence and the plug). Do this before live execution is offered (#789 step 4).
+**How to apply:** When a second rule gets an action (for example `lock.lock` on an unlocked door while away), add its live check to `_no_longer_due` in the same PR, with a test that the action is not run once the condition no longer holds.
+
+Two more things hold only because the plug rule is the one rule with an action, and are due in that same PR (review of #789 step 4, 2026-12-05):
+
+- `acted` (`SentinelEngine._notice_kwargs`) means every entry in `finding.actions` ran, and `_build_actions` then drops Execute, which hands `finding.suggested_actions` to the agent. A rule that suggests more than it runs would lose the button for the rest; a finding that suggests `arm_alarm` keeps "Arm Alarm" although its action ran.
+- The action line and the canary line name the targets and are appended outside `_redact_if_sensitive`. A sensitive finding with an action would show a device name in the push and the persistent notification.
+
+- Every finding with an action is dispatched last in a run, in input order and whatever its severity (`SentinelCorrelator.correlate`), behind the other findings' triage and explanation calls, and the gate judges it on the run's first snapshot. Right for a plug; a high-severity acting finding should go first, or be re-checked like the plug.
+- Only the plug type is exempt from the type cooldown (`_ANY_NEW_ENTITY_TYPES`, `sentinel/suppression.py`). Two findings of another acting type in one run: the second is held as `type_cooldown` and its action waits out the cooldown.
+
+**Dead since #789 item 9:** the correlator keeps every finding that carries an action out of a group (`_kept_apart`, `sentinel/correlator.py`), so in `_dispatch_compound` `_run_actions`, `_ended` and `_ended_in_the_call` are never reached and `_nameable` is always true (`_record_action` and `_confirm` still run, with nothing to do). Nothing enforces this in `CompoundFinding.from_findings`; `_dispatch_compound` logs a warning if a constituent has an action. Remove the dead path, or keep it tested, when that file is next reworked.
+
+**Dry run:** the gaps found in the reviews of #789 steps 5 and 6 and of the once-per-trip dry run are tracked in [#1194](https://github.com/goruck/home-generative-agent/issues/1194).
+
+**Tests not written:** the early record and its completion in `_dispatch_compound` (constituent reasons, `named_anomaly_ids`, a stop during a grouped push) are covered only through the shared helpers; `AuditStore.async_complete_action_record` on a closed or refusing store.
 
 **Effort:** S
-**Priority:** P2
+**Priority:** P3
+**Depends on:** None
+
+---
+
+### An Undo is forgotten when Home Assistant restarts during the trip
+
+**What:** `PlugOnWhileAwayRule._left_on` (`sentinel/rules/plug_on_while_away.py`) holds the plugs the user turned back on with the alert's Undo button, so the rule leaves them alone until the trip ends. It is kept in memory. After a restart, or a reload of the integration (any options save), during the same trip the rule reports the plug again once the delay has passed and, with automatic actions on, turns it off again. A person seen home for a moment ends the trip and clears the list the same way. `ActionHandler._undone` is in memory too, but the audit record's `undo_outcome` covers it.
+
+Smaller gaps in the same feature (review of #789 step 4, second part, 2026-12-05):
+
+- An action that ran on some targets and failed or timed out on others gets no Undo button (`_notice_kwargs` sets `acted` only on full success), and a call that timed out but did act is neither checked by `_confirm` nor covered by Undo.
+- The push that answers an Undo goes to the global notify service (`ActionHandler._async_send_agent_reply`), not to the phone the per-area map sent the alert to; with no global service nothing is sent.
+- `_confirm` reads the state after the explanation, so a plug someone turned back on in those seconds reads as "does not report the change".
+- `_confirm` gives a device 3 s. A plug that reports later (cloud-polled) is said not to show the change on every action, keeps Execute, gets no Undo, and counts as a failed action in the health sensor; the record is not corrected afterwards.
+- An Undo turns a plug on only if it has not changed since Sentinel's action (`ActionHandler._undo_targets`, by `last_changed`). A plug that went unavailable and came back, and every plug after a Home Assistant restart, has a newer `last_changed`: the Undo answers "Nothing to undo", which is then not the real reason. After a restart during the trip the rule also re-dates the trip, so `undo_allowed` refuses the Undo of an action taken before the restart ("no longer available").
+
+**Why:** #789 step 4, 2026-12-05. Latent: automatic actions are forced off. The second alert carries its own Undo, so the cost of the restart case is one repeat.
+
+**How to apply:** Keep the list with the suppression state (it is saved already and loaded at setup), keyed by the trip's start, and drop it when the trip ends. For the gaps: build the Undo button from the targets that changed, pass the alert's notify target to the handler with the finding, and read the state in `_confirm` against `last_changed`.
+
+### Sentinel's stored-action check misses some things an automatic action starts (#831 follow-ups)
+
+**What:** Gaps the #831 review (2026-12-10) left open in `StoredActionCheck` (`agent/indirect_pin.py`) as Sentinel's gate uses it:
+
+- **Power sensors of the same plug.** Automations triggered by the plug's own power or energy sensor (`sensor.dryer_power`, "dryer finished") are not reached: `started_by` follows groups, template-derived entities and device triggers, not a sibling sensor of the same device. Turning the plug off drops the reading, so whatever those automations do is not read, strictly or leniently.
+- **Implicit events past the first hop.** The action itself is always targeted, so `call_service` triggers on its domain are reached. A targetless call inside a started automation (`notify.*`, `persistent_notification.create`, `logbook.log`) fires `call_service` (or `logbook_entry`, `system_log_event`) that an automation filtered to that domain or event listens for; `calls()` looks up nothing for it. `automation_triggered` / `script_started` listeners are matched only when the trigger text names the entity.
+- **One verdict for every call.** The gate is read once per finding, before any call; automations the first call starts may change state or reload before the next call runs. A plug finding usually has one action.
+- **The gate reads twice.** `_rules_reason` runs the strict and the lenient check, each with a fresh `StoredActionReader`, on every automatic action that passes: about 120 ms each with 1500 automations, on the event loop. Share one reader, or open `scene:`/`automation.trigger` only where the reading was lenient so strict contains lenient by construction and the second read goes.
+- **A refused Undo exempts the plugs for the trip.** Nothing was turned on, but `on_undo` still runs, so a plug a schedule or timer turns on later is not reported; with `trip_start` unset (after a reload) the exemption can carry into the next trip. The docs do not mention the exemption.
+- **The unreadable-step warning is once per run.** `_unreadable_started_logged` is never cleared: an automation fixed and broken again is not named a second time until Home Assistant restarts.
+- **A template plug's own unreadable step gets no warning.** A plug that is a template switch whose own `turn_off` script fires an event or uses a templated action is held by both readings, so it is recorded as `critical_action` and `_warn_unreadable_started` never names it.
+- **Test gaps.** No strict-read test at a second hop (automation → entity → its automation) or through the MQTT, `device_tracker.see` and script paths; no engine-level test of the `started_step_unreadable` audit reason on a dry run.
+
+**Why:** Review of the #831 PR. The first three would let an action run that should be held; latent while automatic actions are forced off.
+
+**How to apply:** Follow device-sibling sensors for a plug with a power reading (or name this limit in the docs' best-effort paragraph); in `calls()`, for a call that resolves to no entities, read the `always` reactors plus those filtered to its domain; re-run `_critical_reason` before each call after the first.
+
+**Effort:** M. **Priority:** P2 (before automatic actions launch).
+
+### A reload during an Execute tap can drop the tap's audit record
+
+**What:** An Execute tap on a plug alert (`ActionHandler._outcome_for_tap`, `SentinelEngine.async_run_on_tap`) makes its calls, waits up to 3 s for the plug to show the change (`_confirm`), sends the answer push, and only then writes the outcome with `AuditStore.async_update_response`. A reload or stop in those seconds closes the store, which refuses the late write (`_refuses("user response")`): the plug is off and the record says nothing about the tap. The tap task is not awaited by the engine's stop. Undo (`ActionHandler._undo`) and the old agent path have the same order.
+
+**Why:** Codex edge-case pass on the #789 settled-questions PR, 2026-12-10. Rare (a reload inside a few seconds of a tap) and it loses the audit line, not a device state.
+
+**How to apply:** Write the attempt before the calls (status `execute_started`, not in `_ACTED_STATUSES` until finished) and complete it after, the way `_record_action` / `async_complete_action_record` do for automatic actions; or track tap tasks on the handler and let the store's close wait for them. Same for Undo.
+
+**Effort:** S
+**Priority:** P3
+**Depends on:** None
+
+### An automatic action whose calls were all refused is kept as an acted action
+
+**What:** When every call of an automatic action is refused before it is made (`_not_callable_now`, a stopping engine), `_auto_execute_finding` returns status `error` with only `"not called: ..."` results. `error` is in `_ACTED_STATUSES` (`audit/store.py`), so the record is kept from eviction and read as acted, and the health sensor counts it in `_AUTO_EXEC_TERMINAL` as a failed automatic action. Since the #789 settled-questions PR the level-0 silent path finishes such a record with `autonomy_passive`, so it reaches this mapping more often; the compound path also skips `named_anomaly_ids` / `constituent_reasons` there.
+
+**Why:** Claude edge-case pass 2 on the #789 settled-questions PR, 2026-12-10. Latent: automatic actions are forced off.
+
+**How to apply:** Give a nothing-called outcome its own status (e.g. `not_run`) outside `_ACTED_STATUSES` and `_AUTO_EXEC_TERMINAL`, using `notifier.any_call_made`, and pass the constituent fields through `async_complete_action_record`.
+
+**Effort:** S
+**Priority:** P3
+**Depends on:** None
+
+### Execute tap follow-ups left from the #789 settled-questions review
+
+**What:**
+- A tap stopped part-way because the alert ended (someone came home between two calls) is recorded as `execute_failed` and counts as a failed user action in `action_success_rate`; the push's sentence for the refused plug is always `execute_not_run`, not chosen by `reason_code`.
+- `_no_longer_due_code` (`sentinel/engine.py`) classifies `_no_longer_due`'s English reason strings by prefix/suffix, defaulting to `presence_unknown`; a reworded reason silently changes the push. "No person to tell that everyone is away" (a setup problem) is told as unknown presence.
+- `AuditStore.async_update_response` now drops any later non-acted tap on a record that acted: a False Alarm after an ordinary Execute or Ask Agent no longer reaches `user_response` or the false-positive KPIs (only an INFO log). A later acted outcome (e.g. Trust) still replaces the calls of an earlier one (latent: Trust and plug Execute are never on one push).
+- The level-0 compound path stays silent because `correlator._kept_apart` keeps every finding with actions out of groups; nothing checks that at the use site.
+
+**Why:** Claude edge-case pass 3 on the #789 settled-questions PR, 2026-12-10 (F1, F3–F6). All Low; review cap reached.
+
+**How to apply:** Give an ended-mid-tap stop its own status outside the failure KPI and pick the refused-call sentence by `reason_code`; have `_no_longer_due` return `(code, reason)`; keep a late non-acted response in its own field (like `undo_outcome`) so the KPIs still see it; in the compound level-0 path, log an error and announce if `any_call_made(action_outcome)`.
+
+**Effort:** S
+**Priority:** P3
+**Depends on:** None
+
+### Plug "switched on again": cases the rule gets wrong
+
+**What:** `PlugOnWhileAwayRule` treats a switch from off to on after a delivered alert as a new event (`_switched_on_again`, `sentinel/rules/plug_on_while_away.py`; the engine's `_note_plug_switch`). Known gaps, review pass 3 (2026-12-08):
+
+- A person's switch routed through an automation (a Zigbee remote or wall button bound by an automation, an `input_button`, a voice sentence trigger) carries the automation's context and is not counted: it waits out the pending prompt as before this feature.
+- A switch Sentinel cannot trace (generic thermostat's timer, Node-RED, AppDaemon, a plug whose state report arrives under a fresh context) counts as a person's; `MAX_REALERTS_PER_TRIP` (2) bounds it.
+- The rule's per-trip memory (`_alerted_changed`, `_switched_on`, `_realerts`) is lost on a restart or reload during the trip while the pending prompt is saved, so a switch after the restart waits out the prompt.
+- A re-alert held in a burst batch is noted as delivered (`async_notify` returns True); if level 0 is set before the flush the batch is dropped and the switch is spent (the prompt is cleared too, so only the entity cooldown holds the plug afterwards).
+
+**Why:** Accepted for 3.47.0 (Lindo: filter automation contexts + cap per trip). None loses a first alert; each delays or bounds a repeat.
+
+**How to apply:** If users report missed re-alerts through bound remotes, count an automation whose trigger was a `device`/`event` trigger from a remote as a person. Save the rule's per-trip memory with the suppression state keyed by the trip's start. Note the switch on batch flush, not on hand-off.
+
+### A plug switched on again re-alerts under the same anomaly id: three latent effects
+
+**What:** A plug switched from off to on again after its alert is a new event under the same anomaly id (the same plugs, the same trip): it passes the alert's pending prompt (`_check_pending_prompt`, `sentinel/suppression.py`) and its entity cooldown is capped at 30 minutes (`REOCCURRED_ENTITY_COOLDOWN`). With automatic actions on, this has three effects:
+
+- An Undo on the first push reverses the second action. The Undo button carries only the anomaly id, and `AuditStore.action_record` returns the newest action record for it; `undo_allowed` and the `last_changed` check pass against the newer record, and `leave_on` then exempts the plug for the rest of the trip.
+- A plug the user switched back on by hand is turned off again after the short cooldown, each time. Only Undo calls `leave_on`. A second action inside the tumbling idempotency window (`_compute_execution_id(anomaly_id, ...)`) is refused as `idempotency_duplicate`, so that alert has no action and no line saying why.
+- The newer push replaces the older one's pending finding (`ActionHandler.register_finding`) and, on the phone, its notification (same tag); a False Alarm or snooze tapped on the older push applies to the newer one, and a False Alarm (`renew_prompt`) silences the new event too.
+
+**Why:** Codex and Claude edge-case audit on the plug re-alert change (#789, Andy's beta.2 test 3b), 2026-12-08. Latent: automatic actions are forced off, and the dry run turns nothing off.
+
+**How to apply:** Before live execution is offered, decide whether a plug switched on by hand during the trip is the user's answer (treat it like Undo: `leave_on`) or a new event to act on. Bind Undo to the execution id of the action its push announced, carried in the action id, and refuse an Undo whose execution is not the newest. Leave the phone-tag replacement as is: the newer push is the current state.
+
+**Effort:** S
+**Priority:** P3
 **Depends on:** None
 
 ---
@@ -1476,6 +1542,30 @@ Since step 6 this also covers `radio_new_device_joined`, and since step 7 `netwo
 
 ## Discovery
 
+### Discovery's failure record survives a change of the default Ollama model
+
+**What:** `configured_sentinel_model` (`core/subentry_resolver.py`) identifies the model by provider and saved name. Where no name is saved, the identity is `"<provider>|"` whichever default runs, so pulling the new default and reloading (#1107) changes the model but `discovery_health` keeps the old failure count and its repair issue.
+
+**Why:** Claude review, pass 2 of #1107 (2026-12-11). It clears on the first successful cycle; only a new model that also fails carries the old count on. Unnamed features are more common since #1107, which stopped saving the Ollama default.
+
+**How to apply:** Add the resolved default to the identity without making it depend on whether the server is up: `_OLLAMA_INSTALLED` (`core/utils.py`) keeps a silent server's last list, but only within one Home Assistant run.
+
+**Effort:** S
+**Priority:** P3
+**Depends on:** None
+
+### The notice that discovery keeps failing misses two cases
+
+**What:** The Repairs notice of #1173 needs failed cycles to count (`core/discovery_guard.py`). (1) A cycle that never ends is not counted: only the model call has a time limit in `_run_cycle` (`sentinel/discovery_engine.py`), so a query in `async_fetch_ready_entity_ids` on a frozen database would hold the run lock, the manual trigger would answer `busy`, and the sensor would keep the last outcome. (2) The count starts over when Home Assistant restarts, so with a long interval (the form allows a day) and nightly restarts it never gets to 6.
+
+**Why:** Claude adversarial passes 1 and 2 of the #1173 review (2026-12-10). Neither was reproduced. The hang predates #1173, and the default interval is an hour.
+
+**How to apply:** (1) An overall time limit on the cycle, recorded as `error`. (2) Also raise the notice by the age of the newest record's `completed_at`, which survives a restart; allow for a home that was switched off for a while.
+
+**Effort:** S
+**Priority:** P3
+**Depends on:** None
+
 ### About a fifth of discovery cycles are thrown away as "not valid JSON", and the log hides why
 
 **What:** On the dev box, `Discovery output was not valid JSON.` was logged 10 times between 2026-10-06 05:16 and 2026-10-08 05:00 PDT, out of roughly 48 hourly cycles. The other cycles complete normally ("3 generated, N novel"). The warning goes through `_log_limiter`, so 10 may be an undercount. Each one drops the whole cycle (`discovery_engine.py`, the `json.loads(content)` branch after `extract_final`), and nothing records the raw output, so the cause can't be seen from the log.
@@ -1568,6 +1658,18 @@ That satisfies all three cases at once: different devices with identical prose s
 **Depends on:** —
 
 ---
+
+### The candidate key does not read dot-notation evidence the normalizer reads
+
+**What:** `proposal_templates._extract_entity_id_from_evidence_path` reads evidence written as `lock.front.state` or `sensor.x.attributes.y`; `discovery_semantic._extract_entity_ids` does not. Such a candidate keys with fewer entities than its rule, or as `subject=unknown` with none, and every one of those shares one key, so one stored proposal hides the rest.
+
+**Why:** Found in the #1171 report; a fix was tried in the #1171 PR and dropped after its Codex pass. Reading those paths in the key changes other mirrored legs: a newly read `sensor.*` path turns on `_override_env_prose_steal`, and the sanitizer can then strip "while home" from an entry proposal the normalizer reads through its prose fallback, so approval registers the away rule instead; a context sensor joins a statistical key the normalizer's rule does not name, so the active rule stops covering it.
+
+**How to apply:** Read dot paths only where the leg asks the normalizer (the lock and entry duration keys already do), or move the key to the normalizer's routing (the entry below) first. Test with the two cases above.
+
+**Effort:** M
+**Priority:** P3
+**Depends on:** None
 
 ### Consider deriving candidate keys from the normalizer's actual routing instead of the hand-maintained mirror
 
@@ -1701,6 +1803,17 @@ That satisfies all three cases at once: different devices with identical prose s
 
 ---
 
+### Proposals card and dedup key: two small camera-proposal mismatches
+
+**What:** (1) The card's `_extractEntityIds` does not read a bare evidence path (`binary_sensor.hall_motion.state`), which the normalizer does, so a motion-without-camera proposal citing its sensor that way shows no preview, or a low-battery one when it also cites a battery. (2) A motion proposal that also cites a door-named cover (`cover.garage_door`, `cover.motionblinds_door`) keys as `subject=entry_door`, and with a home condition previews an open-door rule, while the normalizer registers the motion rule, so the active rule does not cover its own proposal.
+
+**Why:** Found in the PR #1240 review. The server registers the right rule in both cases; only the preview and the dedup are off. 12 of 352 stored proposals on the field-test box use bare paths, and none hit (1).
+
+**How to apply:** Teach `_extractEntityIds` the dot-notation leg of `_extract_entity_id_from_evidence_path`, and key a motion-without-camera candidate from the normalizer's rule (`_normalized_rule`), as the unknown-person key does.
+
+**Effort:** S
+**Priority:** P3
+
 ### Night-branch guard symmetry for unknown-person/camera candidates
 
 **What:** The day-agnostic away-motion branch (v3.23.0) excludes unknown-person and camera-evidence candidates so they keep their camera-template routing, but the night branch (v3.22.0) still captures night-worded candidates of those classes — a "unknown person and motion at night while away" candidate registers a low-signal motion rule instead of the sensitive camera rule. Left asymmetric deliberately: changing the night branch's routing would re-key candidates whose rules users already activated (dedup churn without a migration story).
@@ -1710,20 +1823,6 @@ That satisfies all three cases at once: different devices with identical prose s
 **Effort:** M
 **Priority:** P3
 **Depends on:** v3.23.0
-
----
-
-### sensor_threshold_condition rule keys never cover their candidates
-
-**What:** `rule_semantic_key` for `sensor_threshold_condition` emits a 4-field key (`predicate=power_threshold`, no night/home/template fields) while candidates key 7 fields with `predicate=power_anomaly` plus preserved context — `rule_key_covers_candidate_key` is structurally always False (equality fails, no `|template=` strip, field-count mismatch). After approval the LLM hint gap reopens and only the 200-record history filter backstops re-proposals; context variants ("above 1000 at night" vs "while nobody is home") also mint distinct candidate keys and can pile up as pending cards.
-
-**Why:** Pre-existing shape shared with power thresholds (accepted base parity in the #540/#541 ships), but the #541 environmental prompt explicitly encourages threshold candidates for dangerous extremes, materially increasing incidence. Confirmed by ship red-team review (2026-08-11, reproduced); docs/sentinel.md discloses the residual.
-
-**How to apply:** Emit a `power_threshold` candidate predicate when the statistical leg detects threshold prose, and teach `rule_key_covers_candidate_key` to strip context for `power_threshold` rule keys the way it does for `|template=` keys — with a re-proposal-expectation note for existing pending threshold candidates whose keys migrate.
-
-**Effort:** M
-**Priority:** P2
-**Depends on:** v3.28.0
 
 ---
 
@@ -1737,34 +1836,6 @@ That satisfies all three cases at once: different devices with identical prose s
 
 **Effort:** M
 **Priority:** P3
-**Depends on:** v3.28.0
-
----
-
-### Expose unit_of_measurement to the discovery model for threshold proposals
-
-**What:** The reduced snapshot exposes device_class and the rounded state but drops `unit_of_measurement`, while the #541 prompt encourages absolute environmental thresholds ("above 95") — the model cannot distinguish °C from °F or hPa from inHg, and the evaluator compares the proposed number directly against the raw state without conversion. Unit-blind threshold proposals are approval-gated (the card shows the threshold and entity), but the model is guessing.
-
-**Why:** Codex adversarial review during the #541 ship (2026-08-11). Adding a `unit` field to reduced env entities is cheap in tokens but touches the snapshot contract, grouping semantics, and budget tests — deferred rather than slipped into the ship.
-
-**How to apply:** Include `unit` (from `attributes.unit_of_measurement`) on reduced entities for measurement device classes, teach the prompt to cite it, and consider including the unit in the grouping key so mixed-unit same-area sensors don't share a group.
-
-**Effort:** S
-**Priority:** P2
-**Depends on:** v3.28.0
-
----
-
-### Approval-time validation for statistical/threshold rule targets
-
-**What:** Battery approvals validate each cited sensor against live state (`_is_battery_like_state`) and motion approvals resolve prose IDs against the registry, but promoting a baseline_deviation / time_of_day_anomaly / sensor_threshold_condition candidate registers whatever `sensor.*` ID the LLM cited — a hallucinated ID becomes a permanently silent rule, and a real-but-unrelated numeric sensor becomes a wrong rule.
-
-**Why:** Codex adversarial review during the #541 ship (2026-08-11). Advisory-only impact (no actuation), and the signal-preferring target selection shipped in v3.28.0 reduces the wrong-sensor shape, but inert monitoring presented as coverage is the same honesty problem the dead-unavailable-rules TODO tracks.
-
-**How to apply:** In the promote flow's approval path, resolve the target entity against live states and require a numeric reading (and, when metadata exists, a measurement-class device_class/unit) before registering; refuse with `entities_unresolved`/`not_numeric_sensor` reason codes mirroring the battery gate's shape.
-
-**Effort:** M
-**Priority:** P2
 **Depends on:** v3.28.0
 
 ---
@@ -2146,11 +2217,62 @@ label pair ("Server URL" vs "Base URL").
 
 ---
 
+### Check Realtime TTS audio against its text
+
+**What:** `core/realtime_tts.py` speaks through a conversational model told to read word for word;
+the only check on what comes back is `is_silent`. The response also streams
+`response.output_audio_transcript.*` events, which are dropped. Flagged by the edge-case audit on
+PR #1182.
+
+**Why:** A reply that answers or rewords the text instead of reading it (seen live with three
+few-shot examples, not with six over 134 requests) is played, and Home Assistant's TTS cache keys
+on the message, not the audio, so a recurring announcement read wrong is replayed from the cache.
+Text from outside sources (camera descriptions, calendar titles) reaches the model unchecked.
+
+**How to apply:** Collect the transcript deltas, compare them with the input after normalising
+case, punctuation and numbers, and retry once (then fail) when they differ by more than a few
+words. Measure first: the transcript is the model's own, so check how often it disagrees with an
+independent transcription before trusting it as the gate.
+
+**Effort:** S-M
+**Priority:** P3
+
 ## Model Providers
+
+### Reasoning-off warning (#1065): edge cases left after review
+
+**What:** The once-per-model warning in `core/utils.py` (`_note_reasoning_despite_off`, PR #1102) has six known gaps, all a rare or misdirected log line, never a behavior change:
+1. Ambiguity only compares exact `configurable["model"]` names. A cloud member configured by `model_name`, or an alias (`qwen3` vs `qwen3:latest`), sharing a tag with a reasoning-off Ollama fallback can blame the unused fallback.
+2. `_note_reasoning_despite_off` runs unguarded after every Sentinel call; nothing can make it raise today, but a raise would turn a good reply into a failure or mask the `TimeoutError`.
+3. `_THINK_TEXT` matches `<think>` anywhere; a device name containing `<think>` quoted in an explanation would warn once. Anchoring the match to the start of the reply would close it.
+4. gpt-oss gets `reasoning: False` from `reasoning_field` but cannot turn reasoning off and returns it in Ollama's `thinking` field (dropped by ChatOllama), so only the timeout warning fires, and its "pull the tag again" advice cannot help.
+5. Any reply resets the timeout count across categories: triage (10 s) timing out while explanations (30 s) still answer never reaches 3. Only matters when the reasoning is invisible (the `thinking` field case).
+6. Thinking models `_guess_ollama_reasoning` does not recognize get no `reasoning` key, so they are never covered.
+
+**Why:** Third review cycle of PR #1102 (2026-11-28); both adversarial passes said ship as-is and Lindo chose to ship and record these.
+
+**How to apply:** (1) collect `model or model_name` and normalize (lowercase, `:latest` when untagged) in `_reasoning_off_ollama_members` and on the echoed name; (2) wrap both calls in `run_sentinel_model_call` in `try/except Exception` with a debug log; (3) anchor `_THINK_TEXT` at `\A\s*`; (4) give gpt-oss (`OLLAMA_GPT_EFFORT`) its own text or leave it out; (5) key the count by (model, category); (6) docs note or a broader name guess.
+
+**Effort:** S
+**Priority:** P3
+**Depends on:** PR #1102 merged
+
+
+### A deleted embedding provider can hand the store to a different embedding model
+
+**What:** When the Embedding feature's provider is deleted, the resolver (`_feature_chain` in `core/subentry_resolver.py`, #1118) promotes the feature's first ranked fallback, or with none, the first provider with the embedding capability. `split_embedding_chain` (#751) leaves a non-Ollama embedding fallback out of the chain because its vectors would mix with the store's, but the same provider becomes the head (and the store's only embedder) once the pin is gone. A different dimension raises the existing `embedding_dims_mismatch` Repairs issue; a same-size model mixes vectors silently and memory search degrades. Automatic selection had the same exposure before #1118.
+
+**Why:** Claude adversarial pass on the #1118 review (2026-12-02). Lindo chose to record it rather than widen a late 3.46.0 fix.
+
+**How to apply:** For the embedding category on a dangling pin, promote only a provider whose model matches the store's recorded model (or only an Ollama fallback), and otherwise raise a Repairs issue asking the user to choose; apply the same check to automatic selection. Test with a deleted Ollama pin, an OpenAI fallback and a same-size store.
+
+**Effort:** M
+**Priority:** P3
+**Depends on:** None
 
 ### Direct embedding callers with a short limit never fail over
 
-**What:** Two callers call the embedding chain directly, not through the store, and bound it with a limit no longer than a provider's in `FallbackEmbeddings` (30 s plus 0.25 s per text, #969): the camera caption scan (`_RECENT_CAPTION_SCAN_TIMEOUT_SEC`, 10 s, `core/video_analyzer.py`, its `embeddings.aembed_documents`) and the embedding-size probe (`_PROBE_TIMEOUT_S`, 15 s, `core/embedding_store.py`). With a frozen primary and a healthy fallback, the caller cancels the call before the primary's limit fires. A cancel is not a failure, so nothing is recorded, no hold starts and the fallback is never tried there; the caption scan's dedup then fails open. This was already true before #969; it is not a regression. Calls through the store (memory and tool search, the tool-index top-up, caption writes) are not affected: LangGraph's batched store runs them in its own task, so a caller's limit only stops it waiting and the chain carries on.
+**What:** Two callers call the embedding chain directly, not through the store, and bound it with a limit no longer than a provider's in `FallbackEmbeddings` (60 s plus 0.25 s per text, #969, #1151): the camera caption scan (`_RECENT_CAPTION_SCAN_TIMEOUT_SEC`, 10 s, `core/video_analyzer.py`, its `embeddings.aembed_documents`) and the embedding-size probe (`_PROBE_TIMEOUT_S`, 15 s, `core/embedding_store.py`). With a frozen primary and a healthy fallback, the caller cancels the call before the primary's limit fires. A cancel is not a failure, so nothing is recorded, no hold starts and the fallback is never tried there; the caption scan's dedup then fails open. This was already true before #969; it is not a regression. Calls through the store (memory and tool search, the tool-index top-up, caption writes) are not affected: LangGraph's batched store runs them in its own task, so a caller's limit only stops it waiting and the chain carries on.
 
 **Why:** Red team and Codex, review of #969 (2026-11-18). Lindo chose to narrow the docs instead of passing budgets in that PR.
 
@@ -2353,6 +2475,42 @@ label pair ("Server URL" vs "Base URL").
 **Depends on:** None
 
 ## Config Entry Lifecycle
+
+### Retired-model issues are not re-checked while the entry is in a setup error
+
+**What:** `core/retired_model_guard.py` re-reads features, providers and TTS providers on every change to a loaded entry, because Home Assistant reloads nothing when a subentry is deleted. A failed setup runs the entry's unload callbacks, so that listener is gone while the entry sits in `SETUP_ERROR`; the issues stay by design. Deleting an OpenAI TTS provider or model provider then leaves its retired-model warning (or error) until a restart or a successful setup. `SETUP_RETRY` heals itself: the next attempt syncs first.
+
+**Why:** Codex structured review [P2] and Claude adversarial #4 on the retired-TTS branch (2026-11-30); deferred by Lindo as rare and behind a separate setup failure.
+
+**How to apply:** Watch subentry changes at domain scope, as `async_watch_subentry_deletion` (`core/lifecycle.py`) does for Database and Model Provider subentries, and call `async_sync_retired_model_issue` with `saved_inputs(entry)` for an entry that is not loaded. Test: entry in `SETUP_ERROR` with an OpenAI TTS subentry and its warning; remove the subentry; the warning is gone.
+
+**Effort:** S
+**Priority:** P3
+**Depends on:** None
+
+### Retired-model notice: local-midnight cutoff, a disable during setup retry on older HA, duplicate features (#1113)
+
+**What:** Three gaps left in `core/retired_model_guard.py` when #1113 was closed. (1) The switch from warning to error uses Home Assistant's local midnight (`dt_util.start_of_local_day`), while OpenAI's shutdown is not tied to the user's time zone, so the error can show up to about 14 hours early (east of UTC) or late (west of UTC). (2) On Home Assistant before 2026.11, `ir.async_create_issue` has no `config_entry_id` (the `_ISSUE_TAKES_ENTRY` gate). If the entry is disabled while its setup is retrying, the unload never runs and the notice stays until a restart or removal; 2026.11 and later hide it. (3) Two feature subentries of the same type are both listed in the notice, though only the last one runs. The flows create one feature per type, so this needs a hand-edited or damaged entry.
+
+**Why:** Third review pass of #1112 (2026-12-01), tracked in #1113. Items 1, 3 and 5a of that issue shipped in 3.46.0 (#1126, #1127). Lindo moved the rest here on 2026-12-15: no user would notice any of them. (1) is also blocked, because OpenAI's deprecation page gives a date and no hour.
+
+**How to apply:** (1) Once OpenAI states a cutoff time, compare against a fixed UTC instant and schedule the switch with `async_track_point_in_utc_time`. (2) Goes away when the minimum Home Assistant version in `hacs.json` reaches 2026.11: then drop the `_ISSUE_TAKES_ENTRY` gate and always pass `config_entry_id`. (3) In `_runs`, keep only the feature the resolver would run for each category (the last of its type).
+
+**Effort:** S
+**Priority:** P3
+**Depends on:** OpenAI publishing a cutoff time (1); the minimum HA version reaching 2026.11 (2)
+
+### Retired-model check: a turned-off feature's head reads provider settings, not option keys
+
+**What:** For a category whose optional feature is off (Conversation Summary, Camera Image Analysis), `_runs` in `core/retired_model_guard.py` takes the head's model from the provider's stored `{category}_model` or the recommended model. Setup runs that head on `options.get(CONF_<TYPE>_<CATEGORY>_MODEL, RECOMMENDED_*)` instead (`__init__.py` ~4029-4053). They agree today, because the v6 migration trimmed subentry provider settings and popped the legacy OpenAI, Gemini and Ollama model keys from the options. They can disagree for a legacy key left in `entry.data`, and for the compatible and Sentinel model keys, which the migration never popped. Also deferred from the same review: provider and model names go into the Repairs markdown unescaped. Only an admin can set them, and the issue is cosmetic.
+
+**Why:** gstack review of #1113 item 3, cycle 3 (red team, confidence 4; Claude adversarial #1 and #4, Low). Not reachable from current flows, which write neither key.
+
+**How to apply:** Have the resolver expose the head model for a category, the same expression `resolve_runtime_options` and setup use (the options key from `_model_key_for(category, provider_type)`, else the recommended model), and call it from `_runs` for a featureless head. Keep `_stored_model` for fallbacks, where it matches `_fallback_model_name`. For the markdown, escape `*`, backticks, brackets and newlines in `_line`. Test: an entry whose options hold `openai_compatible_summarization_model: gpt-5` with Conversation Summary off and a compatible provider at OpenAI; the guard lists `gpt-5`.
+
+**Effort:** S
+**Priority:** P3
+**Depends on:** None
 
 ### A Sentinel write already under way when its stop gives up still lands
 
