@@ -67,6 +67,15 @@ their own. See [RELEASING.md](RELEASING.md).
 - **Sentinel's setup form says what the level-increase PIN guards.** The PIN is asked for only when the **Set sentinel autonomy level** action raises the level; changing **Autonomy level** in Advanced setup does not ask for it, and the form did not say so. The Autonomy level help now does, and the PIN box and the **Require PIN for autonomy level increases** checkbox have help text, including how a blank PIN box keeps or removes the saved PIN. In English, Czech and Simplified Chinese.
 - **Sentinel's setup form names things the way Home Assistant shows them.** The help text said `sentinel_set_autonomy_level` and `autonomy_level` where Home Assistant shows the **Set sentinel autonomy level** action and the **Autonomy level** attribute of the Sentinel Health sensor, the plug action option ended in `(switch.turn_off)`, and the explanation-language help listed internal field names. In English, Czech, Simplified Chinese, Russian and Turkish.
 
+## [3.47.0-alab.2] - 2026-12-24
+
+### Fixed
+
+- A Russian lock command no longer runs backwards: "открой" or "отопри" that the
+  model sends as `HassTurnOn` (which locks) is refused before the PIN, and the
+  model is told to call `HassTurnOff`; the same for "закрой" and "запри" sent as
+  `HassTurnOff`. Read only for lock targets.
+
 ## [3.47.0-alab.1] - 2026-12-24
 
 Fork release: 3.46.0-alab.8 plus upstream's main after [v3.47.0-beta.8](https://github.com/goruck/home-generative-agent/releases/tag/v3.47.0-beta.8).
