@@ -67,6 +67,19 @@ their own. See [RELEASING.md](RELEASING.md).
 - **Sentinel's setup form says what the level-increase PIN guards.** The PIN is asked for only when the **Set sentinel autonomy level** action raises the level; changing **Autonomy level** in Advanced setup does not ask for it, and the form did not say so. The Autonomy level help now does, and the PIN box and the **Require PIN for autonomy level increases** checkbox have help text, including how a blank PIN box keeps or removes the saved PIN. In English, Czech and Simplified Chinese.
 - **Sentinel's setup form names things the way Home Assistant shows them.** The help text said `sentinel_set_autonomy_level` and `autonomy_level` where Home Assistant shows the **Set sentinel autonomy level** action and the **Autonomy level** attribute of the Sentinel Health sensor, the plug action option ended in `(switch.turn_off)`, and the explanation-language help listed internal field names. In English, Czech, Simplified Chinese, Russian and Turkish.
 
+## [3.47.0-alab.1] - 2026-12-24
+
+Fork release: 3.46.0-alab.8 plus upstream's main after [v3.47.0-beta.8](https://github.com/goruck/home-generative-agent/releases/tag/v3.47.0-beta.8).
+
+### Changed
+
+- **Everything in upstream's main up to 2026-12-24** (see Unreleased, 3.46.2, 3.46.1 and 3.46.0), including the optional wait for Voxprint speaker recognition and the PIN check on the alarm tool.
+- **The fork's fixed PIN replies are kept.** A held action still asks for the PIN, and a PIN-only reply is still checked, without the model.
+
+### Fixed
+
+- Russian text for a script that reports its own failure after a PIN.
+
 ## [3.46.2] - 2026-12-10
 
 ### Added
