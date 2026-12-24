@@ -26,6 +26,9 @@ model's reply then described what it meant to do ("the shade is now open").
   name) are taken out of the request first, unless a name is a command word
   itself ("Lock"). Open and close are read only for a target known not to
   be a lock ("open the front door lock" unlocks it).
+  Russian is read for a lock only (this fork): "открой" or "отопри" asks to
+  unlock it (HassTurnOff) and "закрой" or "запри" to lock it (HassTurnOn),
+  when the request holds that one command and no other.
 * **After the call** (``with_action_performed``): the result says which
   command was sent to each entity ("close command sent to Study Shade"),
   whatever the request, so the reply can match it.
@@ -85,6 +88,20 @@ _NOT_CHECKED_DOMAINS = frozenset(
     {"script", "scene", "automation", "button", "input_button"}
 )
 _LOCK_DOMAIN = "lock"
+# Russian commands, read for a lock only (this fork): "открой" unlocks it,
+# "закрой" locks it. "other" is a second command, so the request is not read.
+# Whole imperatives and infinitives: "закрыта" and "открывай" are not commands.
+_RU_COMMAND = re.compile(
+    r"\b(?:(?P<unlock>открой(?:те)?|открыть|отопри(?:те)?|отпереть"
+    r"|разблокируй(?:те)?|разблокировать)"
+    r"|(?P<lock>закрой(?:те)?|закрыть|запри(?:те)?|запереть"
+    r"|заблокируй(?:те)?|заблокировать)"
+    r"|(?P<other>включи(?:те)?|включить|выключи(?:те)?|выключить"
+    r"|запусти(?:те)?|запустить|останови(?:те)?|остановить))\b",
+    re.IGNORECASE,
+)
+# "не открой", "не надо закрыть"
+_RU_NEGATION = re.compile(r"\bне\s+(?:(?:надо|нужно)\s+)?$", re.IGNORECASE)  # noqa: RUF001
 # Where a call names its target: these words are a name, not a command.
 _NAME_KEYS = ("name", "area", "floor", "entity_id")
 _SEPARATORS = re.compile(r"[-_]+")
@@ -135,6 +152,7 @@ _DONE: dict[str, tuple[str, str]] = {
     "input_button": ("press", "turn off"),
 }
 _DEFAULT_DONE = ("turn on", "turn off")
+_LOCK_VERBS = {ON: "lock", OFF: "unlock"}
 _REQUEST_WORDS = {ON: "open / turn on / lock", OFF: "close / turn off / unlock"}
 
 
@@ -203,7 +221,20 @@ def _command(text: str) -> tuple[str, str, str] | None:  # noqa: PLR0911
     return direction, words, kind
 
 
-def wrong_direction_refusal(
+def _russian_lock_command(text: str) -> tuple[str, str] | None:
+    """Return the direction and word of a Russian request's one lock command."""
+    if len(text) > _MAX_REQUEST_CHARS:
+        return None
+    matches = list(_RU_COMMAND.finditer(text))
+    if len(matches) != 1 or matches[0]["other"]:
+        return None
+    match = matches[0]
+    if _RU_NEGATION.search(text[: match.start()]):
+        return None
+    return (OFF if match["unlock"] else ON), match[0]
+
+
+def wrong_direction_refusal(  # noqa: PLR0911
     tool_name: str,
     tool_args: Mapping[str, Any],
     request_text: str,
@@ -232,6 +263,17 @@ def wrong_direction_refusal(
         if name.lower() in _COMMAND_WORDS:
             continue  # "Lock the lock": the command stays
         text = re.sub(rf"\b{re.escape(name)}\b", " ", text, flags=re.IGNORECASE)
+    right = tool_name.removesuffix(base_tool_name(tool_name))
+    russian = _russian_lock_command(text) if domains == {_LOCK_DOMAIN} else None
+    if russian is not None:
+        direction, word = russian
+        if direction == called:
+            return None
+        return (
+            f"Not run: the user said '{word}', which {_LOCK_VERBS[direction]}s a "
+            f"lock, and {tool_name} {_LOCK_VERBS[called]}s it. "
+            f"Call {right}{_TOOL_FOR[direction]} with the same arguments instead."
+        )
     asked = _command(text)
     if asked is None or asked[0] == called:
         return None
@@ -245,10 +287,10 @@ def wrong_direction_refusal(
         return None
     if kind == _SWITCH and is_lock:
         return None
-    right = tool_name.removesuffix(base_tool_name(tool_name)) + _TOOL_FOR[direction]
     return (
         f"Not run: the user said '{word}', and {tool_name} does the opposite "
-        f"({_REQUEST_WORDS[called]}). Call {right} with the same arguments instead."
+        f"({_REQUEST_WORDS[called]}). Call {right}{_TOOL_FOR[direction]} with the "
+        "same arguments instead."
     )
 
 

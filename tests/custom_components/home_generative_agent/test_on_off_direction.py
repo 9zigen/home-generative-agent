@@ -157,6 +157,60 @@ def test_a_call_against_the_request_is_refused(
     assert (wrong_direction_refusal(tool, args, text) is not None) is refused
 
 
+_SHED = {"name": "Замок сарая", "domain": ["lock"]}
+_ALL_LOCKS = {"domain": ["lock"]}
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "text", "refused"),
+    [
+        # The field case (2026-12-24): "open" locked the shed.
+        ("HassTurnOn", _SHED, "Открой дверь сарая.", True),
+        ("HassTurnOff", _SHED, "Открой дверь сарая.", False),
+        ("HassTurnOn", _ALL_LOCKS, "Открой.", True),
+        ("HassTurnOn", _SHED, "Отоприте сарай, пожалуйста", True),
+        ("HassTurnOn", _SHED, "Можешь открыть сарай?", True),
+        ("HassTurnOn", _SHED, "Разблокируй замок сарая", True),
+        ("HassTurnOff", _SHED, "Закрой дверь сарая", True),
+        ("HassTurnOff", _SHED, "Запри сарай", True),
+        ("HassTurnOn", _SHED, "Закрой дверь сарая", False),
+        # Another kind of target: open is HassTurnOn for a cover.
+        ("HassTurnOn", {"name": "Шторы", "domain": ["cover"]}, "Открой шторы", False),
+        ("HassTurnOff", {"name": "Шторы", "domain": ["cover"]}, "Открой шторы", False),
+        ("HassTurnOn", {"domain": ["lock", "cover"]}, "Открой всё", False),
+        ("HassTurnOn", {"name": "Сарай"}, "Открой сарай", False),
+        # More than one command, a negation or a state: not read.
+        ("HassTurnOn", _SHED, "Закрой погреб и открой сарай", False),
+        ("HassTurnOn", _SHED, "Выключи свет и открой сарай", False),
+        ("HassTurnOn", _SHED, "Не открой случайно сарай", False),  # noqa: RUF001
+        ("HassTurnOff", _SHED, "Не надо закрыть сарай", False),  # noqa: RUF001
+        ("HassTurnOn", _SHED, "Сарай открыт, непорядок", False),
+    ],
+)
+def test_a_russian_lock_command_keeps_its_direction(
+    tool: str, args: dict[str, Any], text: str, *, refused: bool
+) -> None:
+    assert (wrong_direction_refusal(tool, args, text) is not None) is refused
+
+
+def test_the_russian_refusal_names_the_right_tool() -> None:
+    refusal = wrong_direction_refusal(
+        "intent__HassTurnOn", _SHED, "Открой дверь сарая."
+    )
+    assert refusal is not None
+    assert "intent__HassTurnOff" in refusal
+    assert "'Открой', which unlocks a lock" in refusal
+
+
+async def test_a_russian_open_does_not_lock() -> None:
+    api = _FakeAPI(_ha_result(("Замок сарая", "lock.shed")))
+    ctx = _ctx(api, HumanMessage("Открой дверь сарая."))
+
+    await graph._run_ha_tool("intent__HassTurnOn", dict(_SHED), ctx, {"id": "c1"})
+
+    assert api.calls == []
+
+
 def test_the_refusal_names_the_right_tool() -> None:
     refusal = wrong_direction_refusal("intent__HassTurnOff", _SHADES, "Open All Shades")
     assert refusal is not None
