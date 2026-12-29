@@ -16,6 +16,12 @@ provider actually receives:
   entry in its own right; the top-level automatic breakpoint configured on
   the client only ever marks the *last* block, whose prefix (time, memories,
   history) differs on every turn (issue #617).
+* Gemma 4 on an OpenAI-compatible server (vLLM) gets the volatile block as a
+  second system message, right before the turn's user message. Its chat
+  template writes the tool definitions *after* the first system message, so a
+  clock inside that message made the server read every tool again on each
+  request. Only this model: other templates, Qwen's for one, reject a system
+  message that is not the first.
 * Every other provider gets the two blocks collapsed into the plain string
   it always received, so no Anthropic-only key reaches an API that rejects
   unknown content-part fields (OpenAI does).
@@ -28,14 +34,19 @@ the primary is unavailable.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 
 # ``ChatAnthropic._llm_type``; langchain-anthropic itself keys the direct-API
 # request shape on this value, so it is the stable discriminator.
 ANTHROPIC_LLM_TYPE = "anthropic-chat"
+# ``ChatOpenAI._llm_type``, which OpenAI-compatible servers are called through.
+OPENAI_LLM_TYPE = "openai-chat"
+
+_GEMMA_4_NAME = re.compile(r"gemma-?4(?!\d)", re.IGNORECASE)
 
 CACHE_CONTROL_EPHEMERAL: dict[str, str] = {"type": "ephemeral"}
 
@@ -76,6 +87,72 @@ def is_anthropic_chat_model(model: Any) -> bool:
         return False
     # ``_llm_type`` is the abstract discriminator every BaseChatModel defines.
     return getattr(concrete, "_llm_type", None) == ANTHROPIC_LLM_TYPE
+
+
+def _configured_model_name(model: Any) -> str:
+    """
+    Return the name of the model that will be called, or "" when unknown.
+
+    The name is usually not on the chat model but in the ``configurable`` of a
+    ``.with_config`` wrapper around it, where the outermost one wins.
+    """
+    current = model
+    for _ in range(_MAX_UNWRAP_DEPTH):
+        if isinstance(current, BaseChatModel):
+            break
+        config = getattr(current, "config", None)
+        if isinstance(config, dict):
+            name = (config.get("configurable") or {}).get("model_name")
+            if isinstance(name, str) and name:
+                return name
+        inner = next(
+            (
+                found
+                for attr in _WRAPPER_ATTRS
+                if (found := getattr(current, attr, None)) is not None
+            ),
+            None,
+        )
+        if inner is None or inner is current:
+            return ""
+        current = inner
+    name = getattr(current, "model_name", None)
+    return name if isinstance(name, str) else ""
+
+
+def _takes_late_system_message(model: Any, concrete: BaseChatModel) -> bool:
+    """Return True for Gemma 4 on an OpenAI-compatible server."""
+    return getattr(concrete, "_llm_type", None) == OPENAI_LLM_TYPE and bool(
+        _GEMMA_4_NAME.search(_configured_model_name(model))
+    )
+
+
+def _split_system_message(messages: list[Any]) -> list[Any] | None:
+    """
+    Move the volatile block to its own system message before the last user one.
+
+    The position stays the same through a turn's tool calls, so each of them
+    extends the previous request instead of changing its middle. None when the
+    messages do not start with a two-block system message or have no user
+    message to put it in front of.
+    """
+    if not messages or not isinstance(messages[0], SystemMessage):
+        return None
+    texts = _text_blocks(messages[0].content)
+    if texts is None or len(texts) != 2:  # noqa: PLR2004
+        return None
+    last_user = max(
+        (i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=0
+    )
+    if not last_user:
+        return None
+    stable, volatile = texts
+    return [
+        messages[0].model_copy(update={"content": stable}),
+        *messages[1:last_user],
+        SystemMessage(content=volatile),
+        *messages[last_user:],
+    ]
 
 
 def _text_blocks(content: Any) -> list[str] | None:
@@ -127,6 +204,10 @@ def adapt_system_message_for_model(model: Any, messages: Any) -> Any:
     if concrete is None:
         return messages
     anthropic = is_anthropic_chat_model(concrete)
+    if _takes_late_system_message(model, concrete):
+        split = _split_system_message(messages)
+        if split is not None:
+            return split
 
     adapted: list[Any] = []
     changed = False

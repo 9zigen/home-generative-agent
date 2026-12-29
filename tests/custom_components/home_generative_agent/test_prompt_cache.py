@@ -19,7 +19,12 @@ import openai
 import pytest
 from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import ConfigurableField
 from langchain_openai import ChatOpenAI
@@ -28,6 +33,9 @@ from pydantic import Field
 
 import custom_components.home_generative_agent.agent.graph as agent_graph
 from custom_components.home_generative_agent.core.fallback import FallbackChatModel
+from custom_components.home_generative_agent.core.openai_client import (
+    CompatibleChatOpenAI,
+)
 from custom_components.home_generative_agent.core.prompt_cache import (
     adapt_system_message_for_model,
     build_system_message,
@@ -133,6 +141,76 @@ def test_adapt_collapses_to_string_for_openai() -> None:
     adapted = adapt_system_message_for_model(_openai(), _two_block_messages())
     assert adapted[0].content == "STABLE instructions\nCurrent time is 15:09:20."
     assert "cache_control" not in repr(adapted[0])
+
+
+def _compatible(name: str) -> Any:
+    """Build the chat model as async_setup_entry does for a compatible server."""
+    return (
+        CompatibleChatOpenAI(
+            api_key="test-key",  # type: ignore[arg-type]
+            base_url="http://vllm.test/v1",
+        )
+        .configurable_fields(
+            model_name=ConfigurableField(id="model_name"),
+            temperature=ConfigurableField(id="temperature"),
+        )
+        .with_config(config={"configurable": {"model_name": name, "temperature": 0.2}})
+    )
+
+
+@pytest.mark.parametrize(
+    "name", ["google/gemma-4-12B-it-qat-w4a16-ct", "gemma4:12b", "GEMMA-4-31b"]
+)
+@pytest.mark.parametrize("with_tools", [False, True])
+def test_adapt_moves_volatile_text_behind_the_tools_for_gemma_4(
+    name: str,
+    with_tools: bool,  # noqa: FBT001
+) -> None:
+    """Gemma's template puts the tools after the first system message."""
+    model = _compatible(name)
+    if with_tools:
+        model = model.bind_tools([_TOOL])
+    history = [HumanMessage(content="earlier"), AIMessage(content="answer")]
+    system, user = _two_block_messages()
+    adapted = adapt_system_message_for_model(model, [system, *history, user])
+    assert [(m.type, m.content) for m in adapted] == [
+        ("system", "STABLE instructions"),
+        ("human", "earlier"),
+        ("ai", "answer"),
+        ("system", "Current time is 15:09:20."),
+        ("human", "hi"),
+    ]
+    assert adapt_system_message_for_model(model, adapted) is adapted
+    assert len(system.content) == 2, "input system message was mutated"
+
+
+def test_gemma_4_tool_rounds_extend_the_previous_request() -> None:
+    model = _compatible("google/gemma-4-12B-it")
+    first = _two_block_messages()
+    call = AIMessage(content="", tool_calls=[{"name": "t", "args": {}, "id": "1"}])
+    result = ToolMessage(content="done", tool_call_id="1")
+    before = adapt_system_message_for_model(model, first)
+    after = adapt_system_message_for_model(model, [*first, call, result])
+    assert after[: len(before)] == before
+    assert after[len(before) :] == [call, result]
+
+
+@pytest.mark.parametrize(
+    "name", ["Qwen/Qwen3.8-27B", "google/gemma-3-12b-it", "gemma-40b", "gpt-4o"]
+)
+def test_adapt_keeps_one_system_message_for_other_compatible_models(name: str) -> None:
+    """Qwen's template rejects a system message that is not the first."""
+    adapted = adapt_system_message_for_model(_compatible(name), _two_block_messages())
+    assert [m.type for m in adapted] == ["system", "human"]
+    assert adapted[0].content == "STABLE instructions\nCurrent time is 15:09:20."
+
+
+def test_gemma_4_without_a_user_message_keeps_one_system_message() -> None:
+    messages = _two_block_messages()[:1]
+    adapted = adapt_system_message_for_model(_compatible("gemma-4"), messages)
+    assert [m.content for m in adapted] == [
+        "STABLE instructions\nCurrent time is 15:09:20."
+    ]
 
 
 def test_adapt_leaves_unresolvable_model_untouched() -> None:
