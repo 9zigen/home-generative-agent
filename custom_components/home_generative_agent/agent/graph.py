@@ -163,6 +163,7 @@ from .helpers import (
     remote_tool_label,
     remote_tool_name,
     resolve_critical_action_policy,
+    resolve_listed_names,
     runs_a_command_later,
     sanitize_tool_args,
     sanitize_tool_text,
@@ -848,6 +849,12 @@ def _prepare_tool_args(
     kind = tool_args_kind(ctx.hass, tool_name, remote=origin.remote)
     builtin = kind == BUILTIN_INTENT
     if builtin:
+        # First, so the normalizers and the guards below see the real device.
+        # A timer's name is the user's own words, not a device's.
+        if not _is_live_context_tool(tool_name) and "Timer" not in base_tool_name(
+            tool_name
+        ):
+            tool_args = resolve_listed_names(tool_args, ctx.hass)
         tool_args = normalize_intent_for_alarm(tool_name, tool_args, ctx.hass)
         tool_args = normalize_intent_for_lock(tool_name, tool_args, ctx.hass)
     # A remote Home Assistant's tool is never taken for this one's

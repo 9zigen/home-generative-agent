@@ -2738,6 +2738,52 @@ def maybe_fill_lock_entity(  # noqa: PLR0911
     return tool_args
 
 
+def resolve_listed_names(  # noqa: PLR0911
+    tool_args: dict[str, Any], hass: HomeAssistant | None
+) -> dict[str, Any]:
+    """
+    Name the one device a list of its own names means.
+
+    Home Assistant shows the model a device's names as one comma-separated
+    line ("Sofa Light, Ceiling"), and a model may send that whole line as the
+    name, which matches nothing. When the name as given matches nothing, and
+    every name in it matches the same single device exposed to Assist, within
+    the domains, area and floor the call names, that device is sent by its
+    entity id. Anything else is left for Home Assistant to refuse: a name is
+    never picked from the list on its own, since devices can share it.
+    """
+    name = tool_args.get("name")
+    if not hass or tool_args.get("entity_id"):
+        return tool_args
+    if not isinstance(name, str) or "," not in name:
+        return tool_args
+    # A device may carry a comma in its own name: that one is left alone.
+    if _match_names(hass, name, exposed_only=False) != []:
+        return tool_args
+    try:
+        area = _slot_text(tool_args.get("area"))
+        floor = _slot_text(tool_args.get("floor"))
+    except _UnclassifiableSlotError:
+        return tool_args
+    domains = declared_domains(tool_args)
+    common: set[str] | None = None
+    for part in filter(None, (part.strip() for part in name.split(","))):
+        matches = _match_names(hass, part, area=area, floor=floor)
+        found = {
+            state.entity_id
+            for state in matches or []
+            if not domains or state.domain in domains
+        }
+        common = found if common is None else common & found
+        if not common:
+            return tool_args
+    if common is None or len(common) != 1:
+        return tool_args
+    (entity_id,) = common
+    LOGGER.debug("Read the name list %r as %s", name, entity_id)
+    return {**tool_args, "name": entity_id}
+
+
 # Separator Home Assistant puts between a tool's namespace and its own name.
 # HA 2026.9 moved the built-in intent tools into per-integration `llm.py`
 # modules that name them `f"{DOMAIN}__{intent_type}"` (`intent__HassTurnOff`,
