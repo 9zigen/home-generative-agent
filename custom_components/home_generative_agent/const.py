@@ -426,12 +426,12 @@ RECOMMENDED_SENTINEL_BASELINE_WEEKLY_PATTERNS: bool = False
 RECOMMENDED_SENTINEL_BASELINE_DOW_MIN_SAMPLES: int = 4
 # Cyclical load sustained deviation gate — Sprint 4
 # Entities matching CYCLICAL_LOAD_HINTS (fridge/freezer/compressor) must stay
-# above the deviation threshold for this many minutes before firing.  0 = disabled.
-# Default is 45 min: normal compressor off-cycles run 20-40 min, so 20 min fired
-# on every normal cycle.  Real malfunctions (door left open, failed compressor)
-# sustain for hours, so 45 min still catches them while eliminating false positives.
+# too high, or too low, for this many minutes before firing.  0 = disabled.
+# Default is 120 min: normal off-cycles of 85-100 min were measured (#1266), and
+# 45 min fired on each.  Real malfunctions (door left open, failed compressor)
+# sustain for hours, so 120 min still catches them.
 CONF_SENTINEL_BASELINE_SUSTAINED_MINUTES = "sentinel_baseline_sustained_minutes"
-RECOMMENDED_SENTINEL_BASELINE_SUSTAINED_MINUTES: int = 45
+RECOMMENDED_SENTINEL_BASELINE_SUSTAINED_MINUTES: int = 120
 
 # ---- Sentinel daily digest notification ----
 CONF_SENTINEL_DAILY_DIGEST_ENABLED = "sentinel_daily_digest_enabled"
@@ -1423,6 +1423,13 @@ leaves out a detail, call the tool anyway: leave the detail out if the tool
 allows it, or use a sensible default. The rule does not apply when a tool you
 called returned an error or no data.
 """
+
+# A name is dropped when its sensor's heard_at is older than this at request
+# arrival. The limit covers a long command plus transcription.
+SPEAKER_HEARD_MAX_AGE_SECONDS = 60
+# How far ahead heard_at may be: small clock differences, and a result that lands
+# just after the request. Further ahead is a wrong clock or time zone.
+SPEAKER_HEARD_MAX_AHEAD_SECONDS = 10
 
 # A recognized voice is quoted in the prompt and can come from any integration,
 # so it is limited in length and stripped of what could break out of the quotes.

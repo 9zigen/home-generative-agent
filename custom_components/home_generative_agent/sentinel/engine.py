@@ -35,10 +35,7 @@ from custom_components.home_generative_agent.const import (
     CONF_SENTINEL_AUTONOMY_LEVEL,
     CONF_SENTINEL_AWAY_PLUG_DELAY_MIN,
     CONF_SENTINEL_AWAY_PLUGS,
-    CONF_SENTINEL_BASELINE_DOW_MIN_SAMPLES,
-    CONF_SENTINEL_BASELINE_DRIFT_THRESHOLD_PCT,
     CONF_SENTINEL_BASELINE_SUSTAINED_MINUTES,
-    CONF_SENTINEL_BASELINE_WEEKLY_PATTERNS,
     CONF_SENTINEL_CAMERA_ENTRY_LINKS,
     CONF_SENTINEL_COOLDOWN_MINUTES,
     CONF_SENTINEL_ENABLED,
@@ -66,10 +63,7 @@ from custom_components.home_generative_agent.const import (
     RECOMMENDED_SENTINEL_AUTH_IP_RETENTION_DAYS,
     RECOMMENDED_SENTINEL_AUTO_EXEC_CANARY_MODE,
     RECOMMENDED_SENTINEL_AWAY_PLUG_DELAY_MIN,
-    RECOMMENDED_SENTINEL_BASELINE_DOW_MIN_SAMPLES,
-    RECOMMENDED_SENTINEL_BASELINE_DRIFT_THRESHOLD_PCT,
     RECOMMENDED_SENTINEL_BASELINE_SUSTAINED_MINUTES,
-    RECOMMENDED_SENTINEL_BASELINE_WEEKLY_PATTERNS,
     RECOMMENDED_SENTINEL_ENABLED,
     RECOMMENDED_SENTINEL_HA_TOKEN_STALE_DAYS,
     RECOMMENDED_SENTINEL_NETWORK_AUDIT_SHARE_DETAILS,
@@ -123,9 +117,13 @@ from custom_components.home_generative_agent.snapshot.upnp import (
 from . import owed as owed_alerts
 from .alarm_enrichment import async_enrich_alarm_last_changed
 from .autonomy import autonomy_level, override_minutes
-from .baseline import CYCLICAL_LOAD_HINTS
+from .baseline import async_fetch_rule_baselines, is_cyclical
 from .correlator import SentinelCorrelator
-from .dynamic_rules import RuleSensorLogs, evaluate_dynamic_rules
+from .dynamic_rules import (
+    RuleSensorLogs,
+    drop_covered_by_appliance_away,
+    evaluate_dynamic_rules,
+)
 from .execution import (
     MIN_AUTO_EXECUTE_LEVEL,
     ExecutionState,
@@ -227,6 +225,7 @@ from .suppression import (
     SuppressionManager,
     cooldown_stamps,
     false_alarm_cooldown,
+    is_snoozed,
     prompt_is_dismissal,
     purge_expired_prompts,
     register_device_cooldown,
@@ -419,25 +418,6 @@ def _anomaly_type_for_state(entity_id: str, new_state: State) -> str | None:
     return None
 
 
-def _is_cyclical(entity_id: str, friendly_name: str) -> bool:
-    """
-    Return True if this entity is a known normal high-power cycler.
-
-    Splits on dots, underscores, and spaces so that entity IDs like
-    ``sensor.refrigerator_power`` correctly tokenise to ``{"sensor",
-    "refrigerator", "power"}``.  Matching is token-exact (no substring),
-    which prevents short hints from matching unrelated tokens.
-
-    Entities matching CYCLICAL_LOAD_HINTS undergo the sustained deviation gate
-    before firing baseline_deviation or time_of_day_anomaly findings.
-    """
-    tokens = set(
-        re.split(r"[._\s]+", entity_id.lower())
-        + re.split(r"[._\s]+", friendly_name.lower())
-    )
-    return bool(tokens & CYCLICAL_LOAD_HINTS)
-
-
 class SentinelEngine:
     """Periodic sentinel evaluation loop."""
 
@@ -568,6 +548,10 @@ class SentinelEngine:
             is_entity_excluded=self._entity_excluded_for_type,
             dry_run_in_force=self._dry_run_in_force,
         )
+        # When this trip's empty home was first seen, or None with someone
+        # home: an appliance left running is one anomaly per trip (#1270).
+        # In memory, so a restart during a trip starts a new one.
+        self._away_since: datetime | None = None
         self._plug_wake: Callable[[], None] | None = None
         self._plug_wake_at: datetime | None = None
         # Contexts automations and scripts started lately, by id, with when:
@@ -692,11 +676,11 @@ class SentinelEngine:
         # Stores the set of person entity IDs known to be home from the last run.
         self._last_people_home: set[str] = set()
         # Cyclical load sustained deviation gate (Sprint 4).
-        # Maps entity_id -> datetime when entity first exceeded the deviation
-        # threshold in the current sustained episode.  Reset on engine stop.
+        # Maps (entity_id, deviation direction) -> datetime when the entity first
+        # deviated that way in the current sustained episode.  Reset on engine stop.
         # Note: HA restart clears this dict; the first compressor-on cycle after
         # restart waits the full sustained_minutes before notifying (acceptable).
-        self._cyclical_deviation_above_since: dict[str, datetime] = {}
+        self._cyclical_deviation_since: dict[tuple[str, str], datetime] = {}
         # Run telemetry exposed to SentinelHealthSensor.
         self.run_stats: dict[str, Any] = run_stats if run_stats is not None else {}
         # One-way latch set by stop(). An engine belongs to exactly one
@@ -736,7 +720,7 @@ class SentinelEngine:
         while waiting for the sustained_minutes threshold to elapse.  Exposed on
         the health sensor as ``cyclical_entities_gated``.
         """
-        return len(self._cyclical_deviation_above_since)
+        return len({entity_id for entity_id, _ in self._cyclical_deviation_since})
 
     # ---------------------------------------------------------------------- #
     # Autonomy level management
@@ -2367,11 +2351,15 @@ class SentinelEngine:
             # Entity was removed — ignore.
             return
 
-        if (
-            self._plug_rule.plugs
+        came_home = (
+            (self._plug_rule.plugs or self._away_since is not None)
             and new_state.domain == "person"
             and self._person_home_now(new_state)
-        ):
+        )
+        if came_home:
+            # Home and away again between two runs is a new trip (#1270).
+            self._away_since = None
+        if self._plug_rule.plugs and came_home:
             # Told now, not only at the next snapshot: someone who pops home
             # and leaves again between two runs still ends the trip (#789).
             # When this was reported, not when the state last changed: a
@@ -3194,42 +3182,30 @@ class SentinelEngine:
                 # No rule is left to be reported as dead; see the call below.
                 self._rule_sensor_logs.clear()
             else:
-                baselines: dict[str, dict[str, float]] = {}
-                dow_data: dict[str, dict[str, tuple[float, int]]] | None = None
+                stored = await async_fetch_rule_baselines(
+                    self._baseline_updater, self._options
+                )
                 if self._baseline_updater is not None:
-                    baselines = await self._baseline_updater.async_fetch_baselines()
                     # Inject baseline_ready_entities into derived so the discovery
                     # reducer passes them through to the LLM prompt context.
                     ready_ids = (
                         await self._baseline_updater.async_fetch_ready_entity_ids()
                     )
                     snapshot["derived"]["baseline_ready_entities"] = ready_ids
-                    # Fetch DOW data when weekly_patterns is enabled.
-                    weekly_patterns = bool(
-                        self._options.get(
-                            CONF_SENTINEL_BASELINE_WEEKLY_PATTERNS,
-                            RECOMMENDED_SENTINEL_BASELINE_WEEKLY_PATTERNS,
-                        )
-                    )
-                    if weekly_patterns:
-                        dow_data = await self._baseline_updater.async_fetch_dow_data()
-                dow_min_samples = _coerce_int(
-                    self._options.get(CONF_SENTINEL_BASELINE_DOW_MIN_SAMPLES),
-                    RECOMMENDED_SENTINEL_BASELINE_DOW_MIN_SAMPLES,
-                )
-                global_drift_pct = _coerce_float(
-                    self._options.get(CONF_SENTINEL_BASELINE_DRIFT_THRESHOLD_PCT),
-                    RECOMMENDED_SENTINEL_BASELINE_DRIFT_THRESHOLD_PCT,
-                )
+                if snapshot["derived"]["anyone_home"]:
+                    self._away_since = None
+                elif self._away_since is None:
+                    self._away_since = now
                 dynamic_findings = evaluate_dynamic_rules(
                     snapshot,
                     dynamic_rules,
-                    baselines=baselines,
-                    dow_data=dow_data,
-                    dow_min_samples=dow_min_samples,
-                    global_drift_pct=global_drift_pct,
+                    baselines=stored.baselines,
+                    dow_data=stored.dow_data,
+                    dow_min_samples=stored.dow_min_samples,
+                    global_drift_pct=stored.global_drift_pct,
                     unresolved_log=self._rule_sensor_logs.unresolved,
                     unreadable_log=self._rule_sensor_logs.unreadable,
+                    away_since=self._away_since,
                 )
                 sustained_minutes = _coerce_int(
                     self._options.get(CONF_SENTINEL_BASELINE_SUSTAINED_MINUTES),
@@ -3258,6 +3234,11 @@ class SentinelEngine:
 
         if self._rule_entity_exclusions:
             all_findings = self._filter_excluded_findings(all_findings)
+        # After the exclusions: an excluded away finding covers nothing.
+        all_findings = drop_covered_by_appliance_away(
+            all_findings,
+            lambda finding: is_snoozed(self._suppression.state, finding, now),
+        )
         all_findings = self._with_hvac_context(all_findings, snapshot)
 
         # Whether this run's auth-change finding reached the user: None when
@@ -3494,11 +3475,10 @@ class SentinelEngine:
 
         For each finding whose ``template_id`` is ``baseline_deviation`` or
         ``time_of_day_anomaly`` and whose entity matches
-        :data:`CYCLICAL_LOAD_HINTS`:
+        ``CYCLICAL_LOAD_HINTS``:
 
-        * First appearance: record ``now`` in
-          ``_cyclical_deviation_above_since`` and **suppress** the finding
-          (start the clock).
+        * First appearance: record ``now`` in ``_cyclical_deviation_since``
+          and **suppress** the finding (start the clock).
         * Subsequent appearances while elapsed < ``sustained_minutes``:
           **suppress** (keep suppressing).
         * After ``sustained_minutes`` have elapsed: **fire** the finding,
@@ -3507,16 +3487,20 @@ class SentinelEngine:
 
         All other findings pass through unchanged.
 
-        Clock cleanup: after iterating findings, any entity_id that was in
-        ``_cyclical_deviation_above_since`` but did **not** appear in any
-        finding this run is removed (the entity dropped back below threshold).
+        One clock per entity **and direction**: the average of a load that
+        switches between off and full power lies between the two, so every
+        reading deviates.  A single clock would never reset (#1266).
+
+        Clock cleanup: after iterating findings, any clock whose entity did
+        **not** deviate that way this run is removed (the entity is back to
+        normal, or deviates the other way).
         Cleanup runs after gate processing so an entity that rises and falls
         within a single run is tracked from first rise and cleared at end of
         that same run.
 
-        Note on semantics: "sustained" means the entity was present in
-        findings on consecutive engine runs, not that it was continuously
-        above threshold for N wall-clock minutes.  At the default 5-minute
+        Note on semantics: "sustained" means the entity deviated the same way
+        on consecutive engine runs, not that it did so continuously for N
+        wall-clock minutes.  At the default 5-minute
         run cadence the approximation is close enough; document this rather
         than adding wall-clock gap tracking.
 
@@ -3524,7 +3508,7 @@ class SentinelEngine:
         from ``evaluate_dynamic_rules()``.  If static baseline rules are ever
         added, apply the gate to their output as well.
 
-        Note on HA restart: ``_cyclical_deviation_above_since`` is in-memory
+        Note on HA restart: ``_cyclical_deviation_since`` is in-memory
         only and is cleared on restart.  The first compressor-on cycle after
         restart waits the full ``sustained_minutes`` before notifying.
         """
@@ -3532,9 +3516,9 @@ class SentinelEngine:
             return findings
 
         passed: list[AnomalyFinding] = []
-        # Track which entity_ids appeared in this run's cyclical findings so we
+        # Track which clocks this run's cyclical findings kept running so we
         # can clear stale entries at the end.
-        seen_cyclical: set[str] = set()
+        seen_cyclical: set[tuple[str, str]] = set()
 
         for finding in findings:
             template_id = finding.evidence.get("template_id", "")
@@ -3559,16 +3543,17 @@ class SentinelEngine:
             entity_id = finding.triggering_entities[0]
             friendly_name = finding.evidence.get("friendly_name", "")
 
-            if not _is_cyclical(entity_id, str(friendly_name)):
+            if not is_cyclical(entity_id, str(friendly_name)):
                 passed.append(finding)
                 continue
 
-            seen_cyclical.add(entity_id)
+            clock = (entity_id, str(finding.evidence.get("deviation_direction") or ""))
+            seen_cyclical.add(clock)
 
-            first_seen = self._cyclical_deviation_above_since.get(entity_id)
+            first_seen = self._cyclical_deviation_since.get(clock)
             if first_seen is None:
-                # First time above threshold — start the clock, suppress.
-                self._cyclical_deviation_above_since[entity_id] = now
+                # First deviation this way — start the clock, suppress.
+                self._cyclical_deviation_since[clock] = now
                 continue
 
             elapsed = (now - first_seen).total_seconds() / 60.0
@@ -3581,21 +3566,19 @@ class SentinelEngine:
                     entity_id,
                     elapsed,
                 )
-                self._cyclical_deviation_above_since[entity_id] = now
+                self._cyclical_deviation_since[clock] = now
                 continue
             if elapsed < sustained_minutes:
                 # Still within the gate window — suppress.
                 continue
 
             # Gate exceeded — fire and reset clock.
-            self._cyclical_deviation_above_since[entity_id] = now
+            self._cyclical_deviation_since[clock] = now
             passed.append(finding)
 
-        # Remove entries for entities that dropped below threshold this run.
-        # (Not in seen_cyclical means no cyclical finding appeared for them.)
-        stale = set(self._cyclical_deviation_above_since) - seen_cyclical
-        for entity_id in stale:
-            del self._cyclical_deviation_above_since[entity_id]
+        # Remove clocks that no finding of this run kept running.
+        for clock in set(self._cyclical_deviation_since) - seen_cyclical:
+            del self._cyclical_deviation_since[clock]
 
         return passed
 

@@ -29,8 +29,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 from dataclasses import dataclass, field
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components import persistent_notification
@@ -40,6 +41,8 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import PressureConverter
 
 from custom_components.home_generative_agent.const import (
+    CONF_SENTINEL_BASELINE_DOW_MIN_SAMPLES,
+    CONF_SENTINEL_BASELINE_DRIFT_THRESHOLD_PCT,
     CONF_SENTINEL_BASELINE_FRESHNESS_THRESHOLD_SECONDS,
     CONF_SENTINEL_BASELINE_MAX_SAMPLES,
     CONF_SENTINEL_BASELINE_MIN_SAMPLES,
@@ -69,7 +72,6 @@ _PRESSURE_UNITS = frozenset(str(unit) for unit in PressureConverter.VALID_UNITS)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
-    from datetime import datetime
 
     from homeassistant.components.persistent_notification import (
         Notification,
@@ -82,6 +84,7 @@ if TYPE_CHECKING:
 
     from custom_components.home_generative_agent.snapshot.schema import (
         FullStateSnapshot,
+        SnapshotEntity,
     )
 
 LOGGER = logging.getLogger(__name__)
@@ -112,9 +115,7 @@ MINIMUM_POWER_DEVIATION_WATTS = 50.0
 # v1 scope: unambiguous cyclers only.  HVAC/heat/AC/water-heater hints are
 # deferred because they can also indicate genuine away-energy anomalies.
 #
-# Matching uses dot-and-word-boundary-aware tokenisation in _is_cyclical():
-# re.split(r"[._\s]+", entity_id) so sensor.refrigerator_power correctly
-# produces the token "refrigerator".
+# Matching is by whole word; see is_cyclical().
 CYCLICAL_LOAD_HINTS: frozenset[str] = frozenset(
     {
         "fridge",
@@ -123,6 +124,14 @@ CYCLICAL_LOAD_HINTS: frozenset[str] = frozenset(
         "compressor",
     }
 )
+# An appliance that is off most of the day (kettle, microwave, washer) averages
+# close to 0 W, so every ordinary use is far from its average (#1264). A power
+# sensor at or above ACTIVE_POWER_WATTS in less than MOSTLY_IDLE_MAX_SHARE of
+# the samples is one. The share is measured, not guessed from the name or the
+# average: a dryer that runs an hour a day averages over 100 W.
+# 10 W is the "off" level power_enrichment uses too.
+ACTIVE_POWER_WATTS = 10.0
+MOSTLY_IDLE_MAX_SHARE = 0.2
 # Entity-name keywords that identify dedicated appliance circuits.  Only these
 # entities qualify for completion detection; generic power sensors (UPS, fridge,
 # whole-home, server rack) are intentionally excluded.
@@ -151,6 +160,11 @@ BASELINE_UNAVAILABLE = "unavailable"
 
 # Rolling metric name written for the global time-window average.
 METRIC_ROLLING_AVG = "rolling_avg"
+# Share (0-1) of the samples in which a power sensor was active (#1264).
+METRIC_ACTIVE_SHARE = "active_share"
+
+# The rule templates that compare a sensor with a stored average.
+AVERAGE_TEMPLATE_IDS = frozenset({"baseline_deviation", "time_of_day_anomaly"})
 # Ids of the network section's counters (``snapshot["network"]["counters"]``),
 # stored next to entity ids; they never collide with an entity id, which
 # always carries a Home Assistant domain before its dot.
@@ -325,6 +339,13 @@ _FETCH_ESTABLISHED_SQL = """
 SELECT DISTINCT entity_id
 FROM sentinel_baselines
 WHERE metric = %s AND sample_count >= %s
+"""
+
+# Power sensors that are off most of the time (#1264).
+_FETCH_MOSTLY_IDLE_SQL = """
+SELECT entity_id
+FROM sentinel_baselines
+WHERE metric = %s AND sample_count >= %s AND value < %s
 """
 
 # Delete all baselines for a specific entity (or all entities if no filter).
@@ -768,6 +789,8 @@ class SentinelBaselineUpdater:
             )
         )
 
+        active = _active_samples(entity_values, snapshot)
+
         # The write is one transaction: if it rolls back, the day-of-week
         # sums it advanced in memory go back too, or the next write would
         # store a sample the database never kept (#988 review).
@@ -822,6 +845,23 @@ class SentinelBaselineUpdater:
                     )
                     # Discard hourly RETURNING row (not used for establishment).
                     await cur.fetchone()
+
+                    # --- active_share upsert (power sensors only) ---
+                    if entity_id in active:
+                        await cur.execute(
+                            _UPSERT_SQL,
+                            (
+                                entity_id,
+                                METRIC_ACTIVE_SHARE,
+                                "rolling",
+                                active[entity_id],
+                                now,
+                                max_samples,
+                                max_samples,
+                                max_samples,
+                            ),
+                        )
+                        await cur.fetchone()
 
                     # --- DOW (day-of-week) Welford upsert (when enabled) ---
                     if weekly_patterns:
@@ -1304,6 +1344,39 @@ class SentinelBaselineUpdater:
                 result.append(str(eid))
         return result
 
+    async def async_fetch_mostly_idle_entity_ids(self) -> set[str]:
+        """
+        Return the power sensors that are off most of the time (#1264).
+
+        Discovery proposes no statistical rule for their use while someone is
+        home, since evaluation reports none. Empty on any DB error.
+        """
+        min_samples = _coerce_int(
+            self._options.get(CONF_SENTINEL_BASELINE_MIN_SAMPLES),
+            default=RECOMMENDED_SENTINEL_BASELINE_MIN_SAMPLES,
+        )
+        try:
+            async with self._pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    _FETCH_MOSTLY_IDLE_SQL,
+                    (METRIC_ACTIVE_SHARE, min_samples, MOSTLY_IDLE_MAX_SHARE),
+                )
+                rows = await cur.fetchall()
+        except Exception:  # noqa: BLE001
+            LOGGER.debug("Could not fetch mostly idle power sensors.")
+            return set()
+        ids = {
+            str(row.get("entity_id") if isinstance(row, dict) else row[0])
+            for row in rows
+        }
+        # By name too, as evaluation does: a freezer may sit on "plug_7".
+        idle: set[str] = set()
+        for entity_id in ids:
+            state = self._hass.states.get(entity_id)
+            if not is_cyclical(entity_id, state.name if state else ""):
+                idle.add(entity_id)
+        return idle
+
     async def async_fetch_counter_baselines(
         self, metrics: Sequence[str], min_samples: int | None = None
     ) -> dict[str, dict[str, float]]:
@@ -1427,6 +1500,100 @@ def _deviation_distance(
     if params.get("threshold_pct") is not None:
         return None
     return interval_scale_distance(unit, device_class, baseline_value)
+
+
+@dataclass(frozen=True)
+class RuleBaselines:
+    """The stored averages and settings that dynamic rules are evaluated with."""
+
+    baselines: dict[str, dict[str, float]]
+    # None when weekday patterns are off.
+    dow_data: dict[str, dict[str, tuple[float, int]]] | None
+    dow_min_samples: int
+    global_drift_pct: float
+
+
+async def async_fetch_rule_baselines(
+    updater: SentinelBaselineUpdater | None, options: Mapping[str, Any]
+) -> RuleBaselines:
+    """
+    Return what a dynamic rule is compared with.
+
+    The engine and the proposal preview both read it here, so a preview
+    cannot leave out something the live rule uses (#1273).
+    """
+    baselines: dict[str, dict[str, float]] = {}
+    dow_data: dict[str, dict[str, tuple[float, int]]] | None = None
+    if updater is not None:
+        baselines = await updater.async_fetch_baselines()
+        if options.get(
+            CONF_SENTINEL_BASELINE_WEEKLY_PATTERNS,
+            RECOMMENDED_SENTINEL_BASELINE_WEEKLY_PATTERNS,
+        ):
+            dow_data = await updater.async_fetch_dow_data()
+    return RuleBaselines(
+        baselines=baselines,
+        dow_data=dow_data,
+        dow_min_samples=_coerce_int(
+            options.get(CONF_SENTINEL_BASELINE_DOW_MIN_SAMPLES),
+            RECOMMENDED_SENTINEL_BASELINE_DOW_MIN_SAMPLES,
+        ),
+        global_drift_pct=_coerce_float(
+            options.get(CONF_SENTINEL_BASELINE_DRIFT_THRESHOLD_PCT),
+            RECOMMENDED_SENTINEL_BASELINE_DRIFT_THRESHOLD_PCT,
+        ),
+    )
+
+
+def has_average_to_compare(
+    snapshot: FullStateSnapshot, rule: Mapping[str, Any], stored: RuleBaselines
+) -> bool:
+    """
+    Return True when an average-based rule has an average to compare with now.
+
+    Without one its evaluator returns no finding, which is not the same as
+    the reading being ordinary.
+    """
+    params: Mapping[str, Any] = rule.get("params") or {}
+    entity_id = str(params.get("entity_id") or "")
+    metric = str(params.get("metric") or METRIC_ROLLING_AVG)
+    weekday_row: tuple[float, int] | None = None
+    if rule.get("template_id") == "time_of_day_anomaly":
+        slot = _time_of_day_slot(snapshot)
+        if slot is None:
+            return False
+        hour_str, dow, local_hour = slot
+        metric = f"{METRIC_HOURLY_PREFIX}{hour_str}"
+        weekday_row = ((stored.dow_data or {}).get(entity_id) or {}).get(
+            f"{METRIC_DOW_AVG_PREFIX}{dow}_{local_hour}"
+        )
+    average = (stored.baselines.get(entity_id) or {}).get(metric)
+    # The weekday comparison blends the two, so a poisoned (NaN/inf) value in
+    # either leaves nothing to compare with.
+    values = [
+        value
+        for value in (average, weekday_row[0] if weekday_row else None)
+        if value is not None
+    ]
+    return bool(values) and all(math.isfinite(value) for value in values)
+
+
+def _time_of_day_slot(snapshot: FullStateSnapshot) -> tuple[str, int, int] | None:
+    """
+    Return the snapshot's (UTC hour, local weekday, local hour), or None.
+
+    snapshot["derived"]["now"] is always UTC (see snapshot/derived.py). Global
+    hourly baselines are written by UTC hour; day-of-week baselines are
+    written in local time (dt_util.now() in _write_samples), 0 = Monday.
+    """
+    try:
+        now_dt = datetime.fromisoformat(snapshot.get("derived", {}).get("now", ""))
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=UTC)
+        local_dt = dt_util.as_local(now_dt)
+    except (TypeError, ValueError):
+        return None
+    return str(now_dt.hour), local_dt.weekday(), local_dt.hour
 
 
 def evaluate_baseline_deviation(  # noqa: PLR0911, PLR0912, PLR0915
@@ -1587,6 +1754,11 @@ def evaluate_baseline_deviation(  # noqa: PLR0911, PLR0912, PLR0915
         if recently_changed:
             evidence["is_completion"] = True
 
+    if not evidence.get("is_completion") and _ordinary_use(
+        snapshot, entity, params, baselines
+    ):
+        return []
+
     severity_raw = str(rule.get("severity") or "low")
     severity: Severity = (  # type: ignore[assignment]
         severity_raw if severity_raw in {"low", "medium", "high"} else "low"
@@ -1651,24 +1823,10 @@ def evaluate_time_of_day_anomaly(  # noqa: PLR0913
     if not entity_id:
         return []
 
-    derived = snapshot.get("derived", {})
-    now_str = derived.get("now", "")
-    try:
-        from datetime import datetime  # noqa: PLC0415
-
-        now_dt = datetime.fromisoformat(now_str)
-        if now_dt.tzinfo is None:
-            now_dt = now_dt.replace(tzinfo=UTC)
-        # snapshot["derived"]["now"] is always UTC (see snapshot/derived.py).
-        # Global hourly baselines are also written in UTC, so hour_str stays UTC.
-        hour_str = str(now_dt.hour)
-        # DOW baselines are written in local time (dt_util.now() in
-        # _update_baselines), so DOW key lookups must also use local time.
-        local_dt = dt_util.as_local(now_dt)
-        dow = local_dt.weekday()  # 0=Monday, 6=Sunday, local time
-        local_hour = local_dt.hour
-    except (TypeError, ValueError):
+    slot = _time_of_day_slot(snapshot)
+    if slot is None:
         return []
+    hour_str, dow, local_hour = slot
 
     # --- DOW-blended path ---
     if dow_data is not None:
@@ -1781,7 +1939,9 @@ def _evaluate_dow_anomaly(  # noqa: PLR0913
         return []
 
     deviation = abs(current_value - expected)
-    if deviation <= threshold:
+    if deviation <= threshold or _ordinary_use(
+        snapshot, entity, rule.get("params") or {}, baselines
+    ):
         return []
 
     rule_id = str(rule.get("rule_id") or "time_of_day_anomaly")
@@ -1837,6 +1997,95 @@ def _evaluate_dow_anomaly(  # noqa: PLR0913
 # ---------------------------------------------------------------------------
 # Private helpers
 # ---------------------------------------------------------------------------
+
+
+def is_cyclical(entity_id: str, friendly_name: str) -> bool:
+    """
+    Return True if this entity is a known normal high-power cycler.
+
+    Splits on anything but letters and digits, so ``sensor.refrigerator_power``
+    gives ``{"sensor", "refrigerator", "power"}`` and "Mini-Fridge" gives
+    ``{"mini", "fridge"}``.  Matching is token-exact (no substring),
+    which prevents short hints from matching unrelated tokens.
+
+    Entities matching CYCLICAL_LOAD_HINTS undergo the engine's sustained
+    deviation gate before firing baseline_deviation or time_of_day_anomaly
+    findings.
+    """
+    tokens = set(re.split(r"[\W_]+", f"{entity_id} {friendly_name}".lower()))
+    return bool(tokens & CYCLICAL_LOAD_HINTS)
+
+
+# Appliances a person runs and can leave on. Whole words, unlike
+# _APPLIANCE_HINTS, which would find "iron" in "environment". A fridge runs
+# whoever is home, and a meter or a solar inverter is no appliance.
+_ATTENDED_APPLIANCE_WORDS: frozenset[str] = _APPLIANCE_HINTS | {
+    "cooker",
+    "cooktop",
+    "drier",
+    "fryer",
+    "heater",
+    "hob",
+    "stove",
+    "washingmachine",
+}
+
+
+def is_attended_appliance(entity_id: str, friendly_name: str) -> bool:
+    """Return True if this entity is an appliance a person switches on."""
+    if is_cyclical(entity_id, friendly_name):
+        return False
+    tokens = set(re.split(r"[\W_]+", f"{entity_id} {friendly_name}".lower()))
+    return bool(tokens & _ATTENDED_APPLIANCE_WORDS)
+
+
+def _active_samples(
+    entity_values: Mapping[str, float], snapshot: FullStateSnapshot | None
+) -> dict[str, float]:
+    """Return 1.0 (active) or 0.0 (idle) for each sampled power sensor."""
+    if snapshot is None:
+        return {}
+    active: dict[str, float] = {}
+    for entity in snapshot.get("entities", []):
+        entity_id = entity["entity_id"]
+        if entity_id not in entity_values:
+            continue
+        attributes = entity.get("attributes") or {}
+        unit = attributes.get("unit_of_measurement")
+        if attributes.get("device_class") != "power" and not is_power_unit(unit):
+            continue
+        factor = watts_per_unit(unit)
+        if factor is not None:
+            watts = abs(entity_values[entity_id]) * factor
+            active[entity_id] = 1.0 if watts >= ACTIVE_POWER_WATTS else 0.0
+    return active
+
+
+def _ordinary_use(
+    snapshot: FullStateSnapshot,
+    entity: SnapshotEntity,
+    params: Mapping[str, Any],
+    baselines: Mapping[str, Mapping[str, float]],
+) -> bool:
+    """
+    Return True when a deviation is just someone using an idle appliance.
+
+    A kettle, microwave or washer averages close to 0 W, so every use is far
+    from its average (#1264). With someone home that is what the appliance is
+    for. With everyone away it is still reported, and so it is by a rule tuned
+    by hand (discovery writes neither threshold). A home with no person
+    entity counts as occupied: nothing there can say it is empty. A fridge
+    keeps its own gate, the sustained one.
+    """
+    share = (baselines.get(entity["entity_id"]) or {}).get(METRIC_ACTIVE_SHARE)
+    if share is None or not share < MOSTLY_IDLE_MAX_SHARE:
+        return False
+    if any(params.get(key) is not None for key in ("threshold_pct", "threshold_abs")):
+        return False
+    if is_cyclical(entity["entity_id"], str(entity.get("friendly_name") or "")):
+        return False
+    derived = snapshot["derived"]
+    return derived["anyone_home"] or not derived["people_away"]
 
 
 def _friendly_names(snapshot: FullStateSnapshot) -> dict[str, str]:
