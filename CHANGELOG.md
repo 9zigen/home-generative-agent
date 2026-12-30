@@ -73,6 +73,27 @@ their own. See [RELEASING.md](RELEASING.md).
 - **Sentinel's setup form names things the way Home Assistant shows them.** The help text said `sentinel_set_autonomy_level` and `autonomy_level` where Home Assistant shows the **Set sentinel autonomy level** action and the **Autonomy level** attribute of the Sentinel Health sensor, the plug action option ended in `(switch.turn_off)`, and the explanation-language help listed internal field names. In English, Czech, Simplified Chinese, Russian and Turkish.
 - **Previewing a rule that compares a sensor with its average no longer always says it would not trigger** ([#1273](https://github.com/goruck/home-generative-agent/issues/1273)). The `preview_rule_proposal` service checked "unusual value" and "unusual for the time of day" rules without the stored averages, so it answered `would_trigger: false` whatever the sensor read. It now compares as a live run does, weekday patterns included. With no average to compare with, it answers `status: baseline_unavailable` and says whether baselines are off or the average is not ready.
 
+## [3.47.0-alab.4] - 2026-12-30
+
+Fork release: 3.47.0-alab.3 plus upstream's main up to 2026-12-30.
+
+### Changed
+
+- A speaker sensor that gives a `heard_at` time is no longer trusted when that
+  time is stale (see Unreleased).
+
+### Fixed
+
+- Fewer false Sentinel alerts for fridges and everyday appliances, a plainer
+  alert for an appliance running while nobody is home, and a working preview
+  for rules that compare a sensor with its average (see Unreleased).
+
+### After updating
+
+- **Your saved fridge gate is not changed.** If *Cyclical load gate* in
+  Sentinel's **Advanced** setup says 45, raise it to 120, or a fridge that
+  cycles normally can keep raising alerts.
+
 ## [3.47.0-alab.3] - 2026-12-29
 
 ### Changed
