@@ -19,7 +19,7 @@ from homeassistant.components.homeassistant.exposed_entities import (
     async_should_expose,
 )
 from homeassistant.components.media_player import MediaPlayerDeviceClass
-from homeassistant.const import STATE_PLAYING, STATE_UNAVAILABLE
+from homeassistant.const import STATE_PAUSED, STATE_PLAYING, STATE_UNAVAILABLE
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import (
     device_registry as dr,
@@ -91,6 +91,39 @@ def _playing(hass: HomeAssistant, entity_ids: list[str]) -> list[str]:
     return [e for e in entity_ids if _state(hass, e) == STATE_PLAYING]
 
 
+# The queues. Speakers playing as a group share one.
+
+
+def _queue(hass: HomeAssistant, entity_id: str) -> str | None:
+    """Return the id of the Music Assistant queue the speaker is on."""
+    state = hass.states.get(entity_id)
+    return state.attributes.get("active_queue") if state else None
+
+
+def _paused(hass: HomeAssistant, entity_ids: list[str]) -> list[str]:
+    """Return the speakers with paused music: a pause with no queue is not ours."""
+    return [
+        e for e in entity_ids if _state(hass, e) == STATE_PAUSED and _queue(hass, e)
+    ]
+
+
+def _queue_owner(hass: HomeAssistant, entity_id: str) -> str | None:
+    """Return the player whose queue the speaker is on: itself, or its group."""
+    if not (queue := _queue(hass, entity_id)):
+        return None
+    return er.async_get(hass).async_get_entity_id(_PLAYER_DOMAIN, _MA, queue)
+
+
+def _one_per_queue(hass: HomeAssistant, entity_ids: list[str]) -> list[str]:
+    """Keep one speaker for each queue, its owner when it is among them."""
+    kept: dict[str, str] = {}
+    for entity_id in entity_ids:
+        queue = _queue(hass, entity_id) or entity_id
+        if queue not in kept or _queue_owner(hass, entity_id) == entity_id:
+            kept[queue] = entity_id
+    return list(kept.values())
+
+
 # Which speaker a request means
 
 
@@ -160,50 +193,78 @@ def _players_in_the_room(hass: HomeAssistant, config: RunnableConfig) -> list[st
 
 
 def _one_of(hass: HomeAssistant, found: list[str]) -> str | ToolFailure:
-    """Narrow several fitting speakers to one: reachable, then playing."""
+    """Narrow several fitting speakers to one: reachable, then the one playing."""
     reachable = [e for e in found if _state(hass, e) != STATE_UNAVAILABLE]
     if not reachable:
         return ToolFailure(f"Not reachable now: {_names(hass, found)}.")
     if len(reachable) == 1:
         return reachable[0]
-    if len(playing := _playing(hass, reachable)) == 1:
-        return playing[0]
+    if len(on := _one_per_queue(hass, _playing(hass, reachable))) == 1:
+        return on[0]
     return ToolFailure(
         f"Several speakers fit: {_names(hass, reachable)}. Ask the user which one."
     )
 
 
-def _pick_player(
+def _pick_named(
+    hass: HomeAssistant, player: str | None, area: str | None
+) -> str | ToolFailure:
+    """Return the speaker the user named, or why there is none."""
+    if found := _named_players(hass, player, area):
+        return _one_of(hass, found)
+    return ToolFailure(
+        f"No speaker matches '{sanitize_tool_text(player or area or '')}'. "
+        f"Speakers: {_names(hass, _players(hass))}."
+    )
+
+
+def _queue_to_join(
+    hass: HomeAssistant, here: list[str], everyone: list[str]
+) -> str | ToolFailure | None:
+    """
+    Return the speaker whose queue a song added without a name belongs in.
+
+    This room's paused music is still the room's, so it comes before what plays
+    elsewhere. None when neither tells.
+    """
+    if not _playing(hass, here) and (held := _paused(hass, here)):
+        return _one_of(hass, held)
+    on = _one_per_queue(hass, _playing(hass, everyone))
+    return on[0] if len(on) == 1 else None
+
+
+def _pick_player(  # noqa: PLR0913
     hass: HomeAssistant,
     config: RunnableConfig,
     player: str | None,
     area: str | None,
     *,
     follow_music: bool = False,
+    adds: bool = False,
 ) -> str | ToolFailure:
     """
     Return the speaker a request means, or why it cannot be told.
 
-    A named speaker or room wins. Without one, ``follow_music`` takes the one
-    speaker that is playing: for requests about the music that is on, which
-    replace nothing. Otherwise it is the asking device's room, or the only
-    speaker there is. A room with no speaker is asked about, because taking
-    one that plays would replace another room's music.
+    A named speaker or room wins. Without one it is the asking device's room,
+    or the only speaker there is. Requests that replace nothing go where the
+    music is: ``adds`` (queueing) by ``_queue_to_join``, ``follow_music``
+    (asking about it) to the one queue that plays, or to the one paused when
+    the room has no speaker. A room with no speaker is otherwise asked about,
+    because taking one that plays would replace another room's music.
     """
     everyone = _players(hass)
     if not everyone:
         return ToolFailure("No Music Assistant speaker is exposed to Assist.")
     if player or area:
-        if found := _named_players(hass, player, area):
-            return _one_of(hass, found)
-        return ToolFailure(
-            f"No speaker matches '{sanitize_tool_text(player or area or '')}'. "
-            f"Speakers: {_names(hass, everyone)}."
-        )
-    if follow_music and len(playing := _playing(hass, everyone)) == 1:
-        return playing[0]
+        return _pick_named(hass, player, area)
+    here = _players_in_the_room(hass, config)
+    if adds and (joined := _queue_to_join(hass, here, everyone)) is not None:
+        return joined
+    if follow_music and len(on := _one_per_queue(hass, _playing(hass, everyone))) == 1:
+        return on[0]
     only = everyone if len(everyone) == 1 else []
-    if found := _players_in_the_room(hass, config) or only:
+    held = _one_per_queue(hass, _paused(hass, everyone)) if follow_music else []
+    if found := here or only or (held if len(held) == 1 else []):
         return _one_of(hass, found)
     return ToolFailure(
         f"No speaker in this room. Speakers: {_names(hass, everyone)}. "
@@ -220,17 +281,21 @@ def _source_player(
     """Return the speaker to move the music from; ``target`` if already there."""
     if from_player:
         return _pick_player(hass, config, from_player, None)
-    playing = _playing(hass, [e for e in _players(hass) if e != target])
-    if len(playing) == 1:
-        return playing[0]
-    if playing:
+    everyone = _players(hass)
+    on = _playing(hass, everyone) or _paused(hass, everyone)
+    # The target last, so that a group it is in is offered by another speaker.
+    sources = _one_per_queue(hass, sorted(on, key=lambda e: e == target))
+    others = [e for e in sources if e != target]
+    if len(others) == 1:
+        return others[0]
+    if others:
         return ToolFailure(
-            f"Several speakers are playing: {_names(hass, playing)}. "
+            f"Several speakers have music: {_names(hass, others)}. "
             "Ask the user which one to move."
         )
-    if _playing(hass, [target]):
+    if sources:
         return target
-    return ToolFailure("No other speaker is playing.")
+    return ToolFailure("No other speaker is playing or paused.")
 
 
 # The tools
@@ -293,8 +358,7 @@ async def play_music(  # noqa: D417, PLR0913
 
     """
     hass = _hass(config)
-    # Queueing joins the music that is on, wherever it is.
-    target = _pick_player(hass, config, player, area, follow_music=when != "now")
+    target = _pick_player(hass, config, player, area, adds=when != "now")
     if isinstance(target, ToolFailure):
         return target
     optional = {"media_type": media_type, "artist": artist, "shuffle": shuffle}
@@ -360,12 +424,12 @@ async def get_music_queue(  # noqa: D417
         return nothing
     state = _state(hass, target)
     answer: dict[str, Any] = {"speaker": _name(hass, target), "state": state}
-    if state == STATE_PLAYING:
-        answer["now_playing"] = current
+    if state in (STATE_PLAYING, STATE_PAUSED):
+        answer["current"] = current
         answer["next"] = _item_label(queue.get("next_item"))
     else:
         # A stopped queue keeps its last track: it is not what plays now.
-        answer["now_playing"] = None
+        answer["current"] = None
         answer["last_played"] = current
     return json.dumps(answer, ensure_ascii=False)
 
@@ -379,7 +443,7 @@ async def transfer_music(  # noqa: D417
     config: Annotated[RunnableConfig, InjectedToolArg()],
 ) -> str:
     """
-    Move the music that is playing to another speaker or room.
+    Move the music that is playing or paused to another speaker or room.
 
     Args:
         to_player: Speaker to move to, when the user named one.
@@ -394,13 +458,16 @@ async def transfer_music(  # noqa: D417
     source = _source_player(hass, config, from_player, target)
     if isinstance(source, ToolFailure):
         return source
-    if source == target:
+    # Music Assistant moves the queue of the player it is given, and a grouped
+    # speaker's own is empty: give it the group.
+    owner = _queue_owner(hass, source) or source
+    if target in (source, owner):
         return ToolFailure(f"The music is already on {_name(hass, target)}.")
     try:
         await _call(
             config,
             "transfer_queue",
-            {"entity_id": target, "source_player": source, "auto_play": True},
+            {"entity_id": target, "source_player": owner, "auto_play": True},
         )
     except HomeAssistantError as err:
         LOGGER.warning("Music Assistant could not move the queue: %s", err)

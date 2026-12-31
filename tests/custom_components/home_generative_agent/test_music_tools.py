@@ -47,6 +47,7 @@ class _Home:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.satellite = ""
         self.fail: str | HomeAssistantError | None = None
+        self.next_item: dict[str, Any] | None = None
 
     async def setup(self) -> None:
         hass = self.hass
@@ -86,7 +87,7 @@ class _Home:
                             "artists": [{"name": "Miles Davis"}],
                         },
                     },
-                    "next_item": None,
+                    "next_item": self.next_item,
                 }
             }
 
@@ -121,13 +122,28 @@ class _Home:
         async_expose_entity(self.hass, "conversation", entity_id, True)  # noqa: FBT003
         self.set(entity_id, "idle", name)
 
-    def set(self, entity_id: str, state: str, name: str | None = None) -> None:
+    def set(
+        self,
+        entity_id: str,
+        state: str,
+        name: str | None = None,
+        *,
+        queue: str | None = None,
+    ) -> None:
         old = self.hass.states.get(entity_id)
-        self.hass.states.async_set(
-            entity_id,
-            state,
-            {"friendly_name": name or (old.name if old else entity_id)},
-        )
+        attributes = {"friendly_name": name or (old.name if old else entity_id)}
+        if queue:
+            attributes["active_queue"] = queue.split(".")[-1]
+        self.hass.states.async_set(entity_id, state, attributes)
+
+    def group(self, *members: str, expose: bool = True) -> str:
+        """Add a group player that the members play as."""
+        group = "media_player.downstairs"
+        self.add(group, "Downstairs", None)
+        async_expose_entity(self.hass, "conversation", group, expose)
+        for entity_id in (group, *members):
+            self.set(entity_id, "playing", queue=group)
+        return group
 
     async def run(self, tool: str, *, device: str | None = "", **args: Any) -> Any:
         llm_context = SimpleNamespace(
@@ -254,7 +270,7 @@ async def test_queue_is_read_from_the_speaker_that_plays(home: _Home) -> None:
     assert json.loads(result.content) == {
         "speaker": "Nest Hub",
         "state": "playing",
-        "now_playing": "So What by Miles Davis",
+        "current": "So What by Miles Davis",
         "next": None,
     }
 
@@ -528,6 +544,98 @@ async def test_a_stopped_track_is_not_what_plays(home: _Home) -> None:
     assert json.loads(result.content) == {
         "speaker": "Living speaker",
         "state": "idle",
-        "now_playing": None,
+        "current": None,
         "last_played": "So What by Miles Davis",
     }
+
+
+async def test_a_song_joins_this_rooms_paused_queue(home: _Home) -> None:
+    home.set(LIVING, "paused", queue=LIVING)
+    home.set(KITCHEN_HUB, "playing", queue=KITCHEN_HUB)
+
+    await home.run("play_music", query="Numb", when="last")
+
+    assert home.calls[0][1]["entity_id"] == LIVING
+
+
+async def test_a_paused_queue_says_what_comes_next(home: _Home) -> None:
+    home.set(LIVING, "paused", queue=LIVING)
+    home.next_item = {"name": "Freddie Freeloader"}
+
+    result = await home.run("get_music_queue")
+
+    assert json.loads(result.content) == {
+        "speaker": "Living speaker",
+        "state": "paused",
+        "current": "So What by Miles Davis",
+        "next": "Freddie Freeloader",
+    }
+
+
+async def test_a_paused_queue_is_followed_from_a_room_without_a_speaker(
+    home: _Home,
+) -> None:
+    home.set(KITCHEN_HUB, "paused", queue=KITCHEN_HUB)
+
+    result = await home.run("get_music_queue", device=None)
+
+    assert json.loads(result.content)["speaker"] == "Nest Hub"
+
+
+async def test_paused_music_is_moved(home: _Home) -> None:
+    home.set(KITCHEN_HUB, "paused", queue=KITCHEN_HUB)
+
+    result = await home.run("transfer_music")
+
+    assert result.status == "success", result.content
+    assert home.calls[0][1]["source_player"] == KITCHEN_HUB
+
+
+async def test_a_pause_that_is_not_music_assistants_is_not_moved(home: _Home) -> None:
+    home.set(KITCHEN_HUB, "paused")
+
+    result = await home.run("transfer_music")
+
+    assert result.status == "error"
+    assert home.calls == []
+
+
+@pytest.mark.parametrize("exposed", [True, False])
+async def test_a_groups_music_moves_from_the_group(
+    home: _Home,
+    exposed: bool,  # noqa: FBT001
+) -> None:
+    group = home.group(KITCHEN_HUB, KITCHEN_POD, expose=exposed)
+
+    result = await home.run("transfer_music")
+
+    assert result.status == "success", result.content
+    assert home.calls[0][1]["source_player"] == group
+    assert ("Downstairs" in result.content) is exposed
+
+
+async def test_a_grouped_speaker_named_as_the_source_moves_the_group(
+    home: _Home,
+) -> None:
+    group = home.group(KITCHEN_HUB, KITCHEN_POD)
+
+    await home.run("transfer_music", from_player="HomePod")
+
+    assert home.calls[0][1]["source_player"] == group
+
+
+async def test_a_group_counts_as_one_speaker(home: _Home) -> None:
+    home.group(KITCHEN_HUB, KITCHEN_POD, expose=False)
+
+    result = await home.run("get_music_queue", area="Kitchen")
+
+    assert result.status == "success", result.content
+
+
+async def test_moving_a_groups_music_to_the_group_is_refused(home: _Home) -> None:
+    home.group(KITCHEN_HUB, KITCHEN_POD)
+
+    result = await home.run("transfer_music", to_player="Downstairs")
+
+    assert "already on" in result.content
+    assert home.calls == []
