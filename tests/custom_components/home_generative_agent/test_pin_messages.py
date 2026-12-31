@@ -33,6 +33,7 @@ _DUMMY_KWARGS: dict[str, Any] = {
     "target": "target",
     "service": "service",
     "name": "name",
+    "names": "names",
     "kind": "kind",
     "area": "area",
     "floor": "floor",

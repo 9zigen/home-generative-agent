@@ -93,6 +93,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
         # Not a PIN line: the reply to a round of device actions that all
         # succeeded, said without a second model call (graph.py).
         "action_done": "Done.",
+        "round_limit": "That didn't work. Try saying it differently.",
+        "round_limit_problem": "Last error:",
+        "round_limit_failed_step": "The {name} step failed.",
+        "round_limit_trying": "Still to do: {names}.",
         "automation_pin_unset": (
             "This automation performs a critical action, but the "
             "critical-action PIN is enabled without a PIN being set, so "
@@ -265,6 +269,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     "cs": {
         "action_done": "Hotovo.",
+        "round_limit": "Nepovedlo se to. Zkuste to říct jinak.",
+        "round_limit_problem": "Chyba:",
+        "round_limit_failed_step": "Selhal krok {name}.",
+        "round_limit_trying": "Zbývalo: {names}.",
         "automation_pin_unset": (
             "Tato automatizace provádí kritickou akci, ale PIN pro "
             "kritické akce je povolen bez nastaveného PIN kódu, takže ji "
@@ -430,6 +438,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
     # zh-CN and zh-SG here and leaves zh-Hant on English.
     "zh": {
         "action_done": "好了。",
+        "round_limit": "没能完成。请换个说法。",
+        "round_limit_problem": "错误：",
+        "round_limit_failed_step": "失败的步骤：{name}。",
+        "round_limit_trying": "还在尝试：{names}。",
         "automation_pin_unset": (
             "这个自动化会执行关键操作，但关键操作 PIN 已启用却没有设置 PIN，"
             "因此无法确认。请在集成选项中设置 PIN 后重试。"
@@ -560,6 +572,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
     },
     "ru": {
         "action_done": "Готово.",
+        "round_limit": "Не получилось. Попробуйте сказать иначе.",
+        "round_limit_problem": "Ошибка:",
+        "round_limit_failed_step": "Не удался шаг {name}.",
+        "round_limit_trying": "Осталось: {names}.",
         "automation_pin_unset": (
             "Эта автоматизация выполняет важное действие, но ПИН-код ещё не задан, "
             "поэтому подтвердить её нельзя. Задайте ПИН-код в настройках интеграции "

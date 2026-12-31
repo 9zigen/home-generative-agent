@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -164,8 +165,8 @@ async def test_guard_message_repeats_the_last_refusal() -> None:
     result = await _tool_loop_guard(cast("Any", state), _NO_PIN_CONFIG)
 
     text = result["messages"][-1].content
-    assert text.startswith("I wasn't able to complete this request")
-    assert "The last problem was:" in text
+    assert text.startswith("That didn't work.")
+    assert "Last error:" in text
     assert "binary_sensor.x" in text
 
 
@@ -182,7 +183,7 @@ async def test_guard_message_is_generic_after_an_ordinary_round() -> None:
 
     result = await _tool_loop_guard(cast("Any", state), _NO_PIN_CONFIG)
 
-    assert "The last problem was" not in result["messages"][-1].content
+    assert "Last error" not in result["messages"][-1].content
 
 
 def test_graph_module_exports_the_counters() -> None:
@@ -481,11 +482,11 @@ async def test_the_guard_still_apologizes_when_no_pin_line_follows() -> None:
     result = await _tool_loop_guard(state, _pin_turn(prompt=False))
 
     _not_run_answers(result, "b")
-    assert result["messages"][-1].content.startswith("I wasn't able to complete")
+    assert result["messages"][-1].content.startswith("That didn't work.")
 
     # And with no PIN turn at all (another caller of the graph).
     result = await _tool_loop_guard(state, _NO_PIN_CONFIG)
-    assert result["messages"][-1].content.startswith("I wasn't able to complete")
+    assert result["messages"][-1].content.startswith("That didn't work.")
 
 
 @pytest.mark.asyncio
@@ -553,7 +554,7 @@ async def test_a_foreign_refusal_alone_does_not_silence_the_guard() -> None:
 
     result = await _tool_loop_guard(state, _pin_turn(prompt=False))
 
-    assert result["messages"][-1].content.startswith("I wasn't able to complete")
+    assert result["messages"][-1].content.startswith("That didn't work.")
 
 
 @pytest.mark.asyncio
@@ -737,10 +738,8 @@ async def test_guard_names_a_failed_step_but_not_its_error() -> None:
 
     text = await _guard_text(_cut_off_after(error))
 
-    assert text.startswith("I wasn't able to complete this request")
-    assert text.endswith(
-        "The last step that failed was HassTurnOn. Ask me what went wrong."
-    )
+    assert text.startswith("That didn't work.")
+    assert text.endswith("The HassTurnOn step failed.")
     assert "Porch" not in text
     assert "Call the tool again" not in text
 
@@ -757,9 +756,7 @@ async def test_guard_names_a_failed_json_result_without_its_payload() -> None:
 
     text = await _guard_text(_cut_off_after(failed))
 
-    assert text.endswith(
-        "The last step that failed was GetLiveContext. Ask me what went wrong."
-    )
+    assert text.endswith("The GetLiveContext step failed.")
     assert "front_door" not in text
 
 
@@ -775,7 +772,7 @@ async def test_guard_names_the_steps_still_asked_for_after_an_ordinary_round() -
         )
     )
 
-    assert text.endswith("It was still trying: GetLiveContext, get_entity_history.")
+    assert text.endswith("Still to do: GetLiveContext, get_entity_history.")
     assert "failed" not in text
 
 
@@ -789,7 +786,7 @@ async def test_guard_sanitizes_and_caps_a_remote_tool_name() -> None:
     )
 
     text = await _guard_text(_cut_off_after(remote))
-    note = text.split("The last step that failed was ", 1)[1]
+    note = text.split("\n\nThe ", 1)[1]
 
     assert "\u202e" not in note
     assert "quota" not in note
@@ -804,5 +801,24 @@ async def test_guard_skips_a_failed_step_with_no_name() -> None:
 
     text = await _guard_text(_cut_off_after(nameless, "intent__HassTurnOn"))
 
-    assert "failed was" not in text
-    assert text.endswith("It was still trying: HassTurnOn.")
+    assert "step failed" not in text
+    assert text.endswith("Still to do: HassTurnOn.")
+
+
+@pytest.mark.asyncio
+async def test_the_give_up_reply_is_in_home_assistants_language() -> None:
+    """A Russian home hears the apology and the failed step in Russian."""
+    hass = SimpleNamespace(config=SimpleNamespace(language="ru"))
+    config: Any = {"configurable": {"hass": hass}}
+    error = ToolMessage(
+        content="Error: no match",
+        name="intent__HassTurnOn",
+        tool_call_id="a",
+        status="error",
+    )
+
+    result = await _tool_loop_guard(_cut_off_after(error), config)
+
+    text = str(result["messages"][-1].content)
+    assert text.startswith("Не получилось.")  # noqa: RUF001
+    assert text.endswith("Не удался шаг HassTurnOn.")  # noqa: RUF001

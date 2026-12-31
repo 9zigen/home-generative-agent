@@ -5768,7 +5768,9 @@ def _with_interrupted_results(messages: list[AnyMessage]) -> list[AnyMessage]:
     return repaired
 
 
-def _guard_last_step_note(messages: Sequence[AnyMessage]) -> str:
+def _guard_last_step_note(
+    messages: Sequence[AnyMessage], hass: HomeAssistant | None = None
+) -> str:
     """
     Say which step the turn was on when the guard cut it off (#953).
 
@@ -5789,10 +5791,10 @@ def _guard_last_step_note(messages: Sequence[AnyMessage]) -> str:
     earlier = messages[:-1] if asked else messages
     failed = [m for m in _last_round_responses(earlier) if not _result_succeeded(m)]
     if failed and (name := _shown_tool_name(failed[-1].name or "")):
-        return f"\n\nThe last step that failed was {name}. Ask me what went wrong."
+        return "\n\n" + pin_msg(hass, "round_limit_failed_step", name=name)
     names = sorted({_shown_tool_name(call.get("name", "")) for call in asked} - {""})
     if names:
-        return f"\n\nIt was still trying: {', '.join(names)}."
+        return "\n\n" + pin_msg(hass, "round_limit_trying", names=", ".join(names))
     return ""
 
 
@@ -5817,18 +5819,16 @@ async def _tool_loop_guard(state: State, config: RunnableConfig) -> dict[str, An
     answers: list[BaseMessage] = list(_unanswered_calls(messages))
     if _pin_line_is_the_reply(config):
         return {"messages": answers}
-    content = (
-        "I wasn't able to complete this request after several tool-use "
-        "attempts. Please try rephrasing your query or breaking it into "
-        "smaller steps."
-    )
+    hass = config.get("configurable", {}).get("hass")
+    content = pin_msg(hass, "round_limit")
     last_tool = next(
         (m for m in reversed(messages) if isinstance(m, ToolMessage)), None
     )
     if last_tool is not None and _is_automation_refusal(last_tool):
-        content += f"\n\nThe last problem was:\n{last_tool.content}"
+        problem = pin_msg(hass, "round_limit_problem")
+        content += f"\n\n{problem}\n{last_tool.content}"
     else:
-        content += _guard_last_step_note(messages)
+        content += _guard_last_step_note(messages, hass)
     return {"messages": [*answers, AIMessage(content=content)]}
 
 
