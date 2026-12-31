@@ -100,7 +100,12 @@ class _Home:
         )
 
     def add(
-        self, entity_id: str, name: str, area: str | None, *, expose: bool = True
+        self,
+        entity_id: str,
+        name: str,
+        area: str | None,
+        *,
+        device_class: str = "speaker",
     ) -> None:
         domain, object_id = entity_id.split(".")
         registry = er.async_get(self.hass)
@@ -110,9 +115,10 @@ class _Home:
             object_id,
             suggested_object_id=object_id,
             original_name=name,
+            original_device_class=device_class,
         )
         registry.async_update_entity(entity_id, area_id=area)
-        async_expose_entity(self.hass, "conversation", entity_id, expose)
+        async_expose_entity(self.hass, "conversation", entity_id, True)  # noqa: FBT003
         self.set(entity_id, "idle", name)
 
     def set(self, entity_id: str, state: str, name: str | None = None) -> None:
@@ -248,7 +254,7 @@ async def test_queue_is_read_from_the_speaker_that_plays(home: _Home) -> None:
     assert json.loads(result.content) == {
         "speaker": "Nest Hub",
         "state": "playing",
-        "current": "So What by Miles Davis",
+        "now_playing": "So What by Miles Davis",
         "next": None,
     }
 
@@ -315,6 +321,15 @@ async def test_offered_only_with_an_exposed_player(hass: HomeAssistant) -> None:
         ("включите лампу", ()),
         ("поставь таймер на пять минут", ()),
         ("put on the kitchen light", ()),
+        ("Выключи свет и включи Queen", ("play_music",)),
+        ("включи свет, а потом поставь Queen", ("play_music",)),  # noqa: RUF001
+        ("включи Queen и свет", ("play_music",)),
+        ("включи в спальне у окна свет", ()),  # noqa: RUF001
+        ("Поставь на паузу", ()),
+        ("Поставь громкость на 50", ()),
+        ("Включи отопление", ()),
+        ("Включи сигнализацию", ()),
+        ("turn on the fan and play Queen", ("play_music",)),
         ("Включи свет на кухне", ()),
         ("turn on the light and put on the fan", ()),
     ],
@@ -478,3 +493,35 @@ async def test_only_an_empty_queue_reads_as_silence(
 
     assert result.status == status
     assert said in result.content
+
+
+async def test_a_display_is_not_a_speaker(home: _Home) -> None:
+    living = er.async_get(home.hass).async_get(LIVING)
+    assert living is not None
+    home.add("media_player.display", "Display", living.area_id, device_class="tv")
+
+    result = await home.run("play_music", query="Queen")
+
+    assert result.status == "success", result.content
+    assert home.calls[0][1]["entity_id"] == LIVING
+    named = await home.run("play_music", query="Queen", player="Display")
+    assert named.status == "error"
+
+
+async def test_queueing_joins_the_music_that_is_on(home: _Home) -> None:
+    home.set(KITCHEN_HUB, "playing")
+
+    await home.run("play_music", query="Numb", when="next")
+
+    assert home.calls[0][1]["entity_id"] == KITCHEN_HUB
+
+
+async def test_a_stopped_track_is_not_what_plays(home: _Home) -> None:
+    result = await home.run("get_music_queue")
+
+    assert json.loads(result.content) == {
+        "speaker": "Living speaker",
+        "state": "idle",
+        "now_playing": None,
+        "last_played": "So What by Miles Davis",
+    }

@@ -1952,20 +1952,28 @@ MUSIC_QUERY_REGEX = (
     r"|\b(?:музык|песн|песен|альбом|плейлист|радиостанци|джаз)\w*"
     r"|\b(?:трек(?:а|и|у|ов|ом|ами|е)?|радио|очеред(?:ь|и|ью)|играет)\b"  # noqa: RUF001
 )
-# A play verb aimed at a device ("включи свет") is a switch, not music: the
-# tool would only lengthen the prompt of the commonest commands. Whole words
-# only, so that a name such as Светлана is not read as a light.
-MUSIC_DEVICE_WORDS_REGEX = (
-    r"(?i)\b(?:свет(?:а|у|ом)?|светильник(?:а|и|ов)?|ламп(?:а|у|ы|е|очк\w*)?|"  # noqa: RUF001
+# A play verb alone binds play_music: the thing named is often just a name.
+_PLAY_VERBS = (
+    r"(?:play|put on|listen to|включ(?:и|ите|ить|ай|айте)|постав(?:ь|ьте|ить)|"
+    r"сыграй(?:те)?|сыграть|поиграй(?:те)?|послушать|послушаем|"
+    r"запусти(?:те|ть)?|вруби(?:те|ть)?)\b"
+)
+PLAY_VERB_REGEX = rf"(?i)\b{_PLAY_VERBS}"
+# What such a verb can act on that is not music: a device, pause, volume,
+# heating or the alarm. Whole words only, so Светлана is not read as a light.
+_NOT_MUSIC = (
+    r"(?:свет(?:а|у|ом)?|светильник(?:а|и|ов)?|ламп(?:а|у|ы|е|очк\w*)?|"  # noqa: RUF001
     r"люстр(?:а|у|ы)|подсветк(?:а|у|и)|вентилятор(?:а|ы)?|кондиционер(?:а|ы)?|"  # noqa: RUF001
     r"чайник(?:а)?|розетк(?:а|у|и)|обогрев(?:а|атель|атели)?|увлажнител(?:ь|и)|"  # noqa: RUF001
-    r"пылесос(?:а)?|телевизор(?:а|ы)?|таймер(?:а|ы)?|будильник(?:а|и)?)\b"  # noqa: RUF001
-    r"|\bput on the (?:\w+ ){0,2}(?:lights?|lamps?|fan|plug|heater)\b"
+    r"пылесос(?:а)?|телевизор(?:а|ы)?|таймер(?:а|ы)?|будильник(?:а|и)?|"  # noqa: RUF001
+    r"пауз(?:у|е)|громкост(?:ь|и)|звук(?:а)?|отоплени(?:е|я)|сигнализаци(?:ю|я|и))\b"  # noqa: RUF001
 )
-PLAY_VERB_REGEX = (
-    r"(?i)\b(?:play|put on|listen to|включ(?:и|ите|ить|ай|айте)|"
-    r"постав(?:ь|ьте|ить)|сыграй(?:те)?|сыграть|поиграй(?:те)?|послушать|"
-    r"послушаем|запусти(?:те|ть)?|вруби(?:те|ть)?)\b"
+# The verb with such an object. It is cut out before looking for another play
+# verb, so "выключи свет и включи Queen" still asks for music. Without this a
+# switching command would carry the music tool: a longer prompt for nothing.
+NOT_MUSIC_COMMAND_REGEX = (
+    rf"(?i)\b{_PLAY_VERBS}\s+(?:(?!(?:и|а|and)\b)\w+\s+){{0,4}}?{_NOT_MUSIC}"  # noqa: RUF001
+    r"|\bput on the (?:\w+ ){0,2}(?:lights?|lamps?|fan|plug|heater)\b"
 )
 # A request to do something after a delay ("lock the door in 30 seconds",
 # "turn off the fan after an hour"). Home Assistant runs one through a timer

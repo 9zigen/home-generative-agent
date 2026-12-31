@@ -66,12 +66,12 @@ from custom_components.home_generative_agent.const import (
     EMBEDDING_MODEL_PROMPT_TEMPLATE,
     MAX_AFFIRMATIVE_FOLLOW_UP_WORDS,
     MAX_REFERENTIAL_FOLLOW_UP_WORDS,
-    MUSIC_DEVICE_WORDS_REGEX,
     MUSIC_QUERY_REGEX,
     NO_REPLY_APOLOGY,
     NO_REPLY_PARTIAL,
     NO_REPLY_REFUSED,
     NON_OPEN_ACTUATION_KEYWORDS_REGEX,
+    NOT_MUSIC_COMMAND_REGEX,
     OPEN_AS_STATE_REGEX,
     OPEN_COMMAND_CLAUSE_REGEX,
     PAST_SUMMARY_NOTE,
@@ -2015,9 +2015,8 @@ def _music_tools_wanted(query: str) -> tuple[str, ...]:
     text = query[:_MAX_INTENT_SCAN_CHARS]
     if re.search(MUSIC_QUERY_REGEX, text):
         return ("play_music", "get_music_queue", "transfer_music")
-    if not re.search(PLAY_VERB_REGEX, text):
-        return ()
-    return () if re.search(MUSIC_DEVICE_WORDS_REGEX, text) else ("play_music",)
+    rest = re.sub(NOT_MUSIC_COMMAND_REGEX, " ", text)
+    return ("play_music",) if re.search(PLAY_VERB_REGEX, rest) else ()
 
 
 async def _append_music_tools(
