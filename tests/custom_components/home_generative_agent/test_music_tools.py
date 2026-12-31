@@ -639,3 +639,20 @@ async def test_moving_a_groups_music_to_the_group_is_refused(home: _Home) -> Non
 
     assert "already on" in result.content
     assert home.calls == []
+
+
+async def test_a_speaker_given_as_a_room_is_found(home: _Home) -> None:
+    home.add("media_player.downstairs", "Downstairs", None)
+
+    result = await home.run("play_music", query="jazz", area="Downstairs")
+
+    assert result.status == "success", result.content
+    assert home.calls[0][1]["entity_id"] == "media_player.downstairs"
+
+
+async def test_a_room_that_is_no_speakers_name_is_refused(home: _Home) -> None:
+    result = await home.run("play_music", query="jazz", area="Attic")
+
+    assert result.status == "error"
+    assert "No speaker matches 'Attic'" in result.content
+    assert home.calls == []

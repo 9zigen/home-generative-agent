@@ -164,7 +164,9 @@ def _named_players(
 ) -> list[str]:
     """Return the speakers the user named, by speaker, room or both."""
     if not player:
-        return _match(hass, name=None, area=area)
+        # A speaker or a group is often given as a room ("downstairs").
+        found = _match(hass, name=None, area=area)
+        return found or (_match_name(hass, area, None) if area else [])
     return (
         (_match_name(hass, player, area) if area else [])
         or _match_name(hass, player, None)
@@ -350,8 +352,9 @@ async def play_music(  # noqa: D417, PLR0913
         query: What to play: a song, album, artist, playlist, station or genre.
         media_type: The kind of thing query names, when the user said.
         artist: The artist of the song or album named in query.
-        player: Speaker name, only when the user named one.
-        area: Room name, only when the user named one.
+        player: Speaker or speaker group name, only when the user named one.
+        area: Room name, only when the user named one. A floor is a group's name,
+            so give it as the player.
         when: "now" replaces what plays, "next" queues it next, "last" at the end.
         shuffle: Play in random order.
         similar: Keep going with similar music.
@@ -399,8 +402,9 @@ async def get_music_queue(  # noqa: D417
     Say what is playing on a speaker and what comes next.
 
     Args:
-        player: Speaker name, only when the user named one.
-        area: Room name, only when the user named one.
+        player: Speaker or speaker group name, only when the user named one.
+        area: Room name, only when the user named one. A floor is a group's name,
+            so give it as the player.
 
     """
     hass = _hass(config)
@@ -446,7 +450,7 @@ async def transfer_music(  # noqa: D417
     Move the music that is playing or paused to another speaker or room.
 
     Args:
-        to_player: Speaker to move to, when the user named one.
+        to_player: Speaker or group (a floor) to move to, when the user named one.
         to_area: Room to move to, when the user named one. Neither means here.
         from_player: Speaker to move from, only when the user named one.
 
