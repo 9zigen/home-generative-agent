@@ -17,6 +17,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import floor_registry as fr
 from homeassistant.setup import async_setup_component
 from langchain_core.runnables import RunnableLambda
 from pytest_homeassistant.common import MockConfigEntry
@@ -656,3 +657,98 @@ async def test_a_room_that_is_no_speakers_name_is_refused(home: _Home) -> None:
     assert result.status == "error"
     assert "No speaker matches 'Attic'" in result.content
     assert home.calls == []
+
+
+GROUP = "media_player.downstairs"
+
+
+def _add_group(home: _Home, alias: str = "Нижний этаж") -> None:
+    home.add(GROUP, "Downstairs", None)
+    er.async_get(home.hass).async_update_entity(
+        GROUP, aliases=[er.COMPUTED_NAME, alias]
+    )
+
+
+def _add_floor(home: _Home, name: str, *area_names: str) -> None:
+    areas = ar.async_get(home.hass)
+    floor = fr.async_get(home.hass).async_create(name)
+    for area_name in area_names:
+        area = areas.async_get_area_by_name(area_name) or areas.async_create(area_name)
+        areas.async_update(area.id, floor_id=floor.floor_id)
+
+
+@pytest.mark.parametrize("argument", ["player", "area", "floor"])
+async def test_a_group_name_cut_short_is_found(home: _Home, argument: str) -> None:
+    _add_group(home)
+
+    result = await home.run("play_music", query="jazz", **{argument: "Нижний"})
+
+    assert result.status == "success", result.content
+    assert home.calls[0][1]["entity_id"] == GROUP
+
+
+@pytest.mark.parametrize("name", ["Нижн", "этаж"])
+async def test_only_whole_leading_words_count(home: _Home, name: str) -> None:
+    _add_group(home)
+
+    result = await home.run("play_music", query="jazz", player=name)
+
+    assert result.status == "error"
+    assert home.calls == []
+
+
+async def test_a_short_name_that_fits_two_speakers_is_refused(home: _Home) -> None:
+    _add_group(home)
+    home.add("media_player.hall", "Hall", None)
+    er.async_get(home.hass).async_update_entity(
+        "media_player.hall", aliases=["Нижний холл"]
+    )
+
+    result = await home.run("play_music", query="jazz", player="Нижний")
+
+    assert result.status == "error"
+    assert home.calls == []
+
+
+async def test_a_floor_picks_its_speaker_over_this_rooms(home: _Home) -> None:
+    home.add("media_player.loft", "Loft speaker", None)
+    areas = ar.async_get(home.hass)
+    er.async_get(home.hass).async_update_entity(
+        "media_player.loft", area_id=areas.async_create("Attic").id
+    )
+    _add_floor(home, "Upstairs", "Attic")
+
+    result = await home.run("play_music", query="jazz", floor="Upstairs")
+
+    assert result.status == "success", result.content
+    assert home.calls[0][1]["entity_id"] == "media_player.loft"
+
+
+@pytest.mark.parametrize("floor", ["Downstairs", "Нижний этаж"])
+async def test_a_groups_name_comes_before_a_floors(home: _Home, floor: str) -> None:
+    _add_group(home)
+    _add_floor(home, floor, "Living Room", "Kitchen")
+
+    result = await home.run("play_music", query="jazz", floor=floor)
+
+    assert result.status == "success", result.content
+    assert home.calls[0][1]["entity_id"] == GROUP
+
+
+async def test_the_queue_of_a_floor_is_read(home: _Home) -> None:
+    _add_group(home)
+
+    result = await home.run("get_music_queue", floor="Нижний этаж")
+
+    assert result.status == "success", result.content
+    assert home.calls == [("get_queue", {"entity_id": GROUP})]
+
+
+async def test_music_moves_to_a_floor(home: _Home) -> None:
+    _add_group(home)
+    home.set(KITCHEN_POD, "playing", queue=KITCHEN_POD)
+
+    result = await home.run("transfer_music", to_floor="Нижний этаж")
+
+    assert result.status == "success", result.content
+    assert home.calls[0][1]["entity_id"] == GROUP

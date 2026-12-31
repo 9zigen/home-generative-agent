@@ -127,13 +127,20 @@ def _one_per_queue(hass: HomeAssistant, entity_ids: list[str]) -> list[str]:
 # Which speaker a request means
 
 
-def _match(hass: HomeAssistant, *, name: str | None, area: str | None) -> list[str]:
-    """Return the speakers Home Assistant matches by name, alias or area."""
+def _match(
+    hass: HomeAssistant,
+    *,
+    name: str | None = None,
+    area: str | None = None,
+    floor: str | None = None,
+) -> list[str]:
+    """Return the speakers Home Assistant matches by name, alias, area or floor."""
     result = intent.async_match_targets(
         hass,
         intent.MatchTargetsConstraints(
             name=name,
             area_name=area,
+            floor_name=floor,
             domains={_PLAYER_DOMAIN},
             assistant=_ASSISTANT,
             allow_duplicate_names=True,
@@ -159,19 +166,50 @@ def _match_name(hass: HomeAssistant, name: str, area: str | None) -> list[str]:
     return sorted(set.intersection(*matches)) if matches else []
 
 
+def _match_start(hass: HomeAssistant, name: str) -> list[str]:
+    """
+    Match a name cut short, such as "Downstairs" for "Downstairs speakers".
+
+    Whole words only, and only when one speaker has a name beginning so.
+    """
+    if not (words := name.casefold().split()):
+        return []
+    registry = er.async_get(hass)
+    found = []
+    for entity_id in _players(hass):
+        state = hass.states.get(entity_id)
+        entry = registry.async_get(entity_id)
+        names = [state.name if state else None, *(entry.aliases if entry else ())]
+        if any(
+            isinstance(full, str) and full.casefold().split()[: len(words)] == words
+            for full in names
+        ):
+            found.append(entity_id)
+    return found if len(found) == 1 else []
+
+
 def _named_players(
     hass: HomeAssistant, player: str | None, area: str | None
 ) -> list[str]:
-    """Return the speakers the user named, by speaker, room or both."""
+    """Return the speakers the user named, by speaker, room or floor."""
     if not player:
-        # A speaker or a group is often given as a room ("downstairs").
-        found = _match(hass, name=None, area=area)
-        return found or (_match_name(hass, area, None) if area else [])
+        if not area:
+            return []
+        # A speaker or a group is often given as a room ("downstairs"). Its name
+        # comes before a floor's: a group for a floor may be called after it.
+        return (
+            _match(hass, area=area)
+            or _match_name(hass, area, None)
+            or _match(hass, floor=area)
+            or _match_start(hass, area)
+        )
     return (
         (_match_name(hass, player, area) if area else [])
         or _match_name(hass, player, None)
-        # A room is often given as the speaker ("on the kitchen").
-        or _match(hass, name=None, area=player)
+        # A room or floor is often given as the speaker ("on the kitchen").
+        or _match(hass, area=player)
+        or _match(hass, floor=player)
+        or _match_start(hass, player)
     )
 
 
@@ -191,7 +229,7 @@ def _players_in_the_room(hass: HomeAssistant, config: RunnableConfig) -> list[st
     device = dr.async_get(hass).async_get(device_id) if device_id else None
     if not device or not device.area_id:
         return []
-    return _match(hass, name=None, area=device.area_id)
+    return _match(hass, area=device.area_id)
 
 
 def _one_of(hass: HomeAssistant, found: list[str]) -> str | ToolFailure:
@@ -335,6 +373,7 @@ async def play_music(  # noqa: D417, PLR0913
     artist: str | None = None,
     player: str | None = None,
     area: str | None = None,
+    floor: str | None = None,
     when: Literal["now", "next", "last"] = "now",
     shuffle: bool = False,  # noqa: FBT001, FBT002
     similar: bool = False,  # noqa: FBT001, FBT002
@@ -353,14 +392,15 @@ async def play_music(  # noqa: D417, PLR0913
         media_type: The kind of thing query names, when the user said.
         artist: The artist of the song or album named in query.
         player: Speaker or speaker group name, only when the user named one.
-        area: Room name, only when the user named one. A floor is a group's name,
-            so give it as the player.
+        area: Room name, only when the user named one.
+        floor: Floor name, only when the user named a floor.
         when: "now" replaces what plays, "next" queues it next, "last" at the end.
         shuffle: Play in random order.
         similar: Keep going with similar music.
 
     """
     hass = _hass(config)
+    area = area or floor
     target = _pick_player(hass, config, player, area, adds=when != "now")
     if isinstance(target, ToolFailure):
         return target
@@ -395,6 +435,7 @@ def _item_label(item: dict[str, Any] | None) -> str | None:
 async def get_music_queue(  # noqa: D417
     player: str | None = None,
     area: str | None = None,
+    floor: str | None = None,
     *,
     config: Annotated[RunnableConfig, InjectedToolArg()],
 ) -> str:
@@ -403,11 +444,12 @@ async def get_music_queue(  # noqa: D417
 
     Args:
         player: Speaker or speaker group name, only when the user named one.
-        area: Room name, only when the user named one. A floor is a group's name,
-            so give it as the player.
+        area: Room name, only when the user named one.
+        floor: Floor name, only when the user named a floor.
 
     """
     hass = _hass(config)
+    area = area or floor
     target = _pick_player(hass, config, player, area, follow_music=True)
     if isinstance(target, ToolFailure):
         if not (player or area) and not _playing(hass, _players(hass)):
@@ -443,6 +485,7 @@ async def transfer_music(  # noqa: D417
     to_player: str | None = None,
     to_area: str | None = None,
     from_player: str | None = None,
+    to_floor: str | None = None,
     *,
     config: Annotated[RunnableConfig, InjectedToolArg()],
 ) -> str:
@@ -450,13 +493,15 @@ async def transfer_music(  # noqa: D417
     Move the music that is playing or paused to another speaker or room.
 
     Args:
-        to_player: Speaker or group (a floor) to move to, when the user named one.
-        to_area: Room to move to, when the user named one. Neither means here.
+        to_player: Speaker or group to move to, when the user named one.
+        to_area: Room to move to, when the user named one.
         from_player: Speaker to move from, only when the user named one.
+        to_floor: Floor to move to, when the user named a floor. With no speaker,
+            room or floor to move to, it moves here.
 
     """
     hass = _hass(config)
-    target = _pick_player(hass, config, to_player, to_area)
+    target = _pick_player(hass, config, to_player, to_area or to_floor)
     if isinstance(target, ToolFailure):
         return target
     source = _source_player(hass, config, from_player, target)
