@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from homeassistant.components.homeassistant.exposed_entities import (
@@ -45,6 +46,12 @@ _MA = "music_assistant"
 _PLAYER_DOMAIN = "media_player"
 _ASSISTANT = "conversation"
 _ENQUEUE = {"now": "replace", "next": "next", "last": "add"}
+# Words the model may leave in front of a name when it also asks for similar music.
+_LIKE_PREFIX = re.compile(
+    r"^\s*(?:(?:something|music|songs)\s+(?:like|similar\s+to)|similar\s+to|"
+    r"(?:(?:что-нибудь|что-то|музык[ау])\s+)?похож(?:ее|ую|ие)\s+на)\s+",  # noqa: RUF001
+    re.IGNORECASE,
+)
 
 
 # The speakers
@@ -122,6 +129,24 @@ def _one_per_queue(hass: HomeAssistant, entity_ids: list[str]) -> list[str]:
         if queue not in kept or _queue_owner(hass, entity_id) == entity_id:
             kept[queue] = entity_id
     return list(kept.values())
+
+
+def _audible(hass: HomeAssistant, entity_id: str) -> list[str]:
+    """
+    Return the speakers whose music a question about this one means.
+
+    A group's own queue is empty while its speakers play on their own, so then
+    it is them. Paused counts: music is often paused while someone speaks.
+    """
+    state = hass.states.get(entity_id)
+    grouped = (state.attributes.get("group_members") if state else None) or []
+    ours = set(_players(hass))
+    members = [e for e in grouped if e in ours and e != entity_id]
+    for having_music in (_playing, _paused):
+        for speakers in ([entity_id], members):
+            if found := having_music(hass, speakers):
+                return _one_per_queue(hass, found)
+    return [entity_id]
 
 
 # Which speaker a request means
@@ -312,6 +337,22 @@ def _pick_player(  # noqa: PLR0913
     )
 
 
+def _named_source(
+    hass: HomeAssistant, config: RunnableConfig, from_player: str
+) -> str | ToolFailure:
+    """Return the speaker with the music of the one the user named."""
+    named = _pick_player(hass, config, from_player, None)
+    if isinstance(named, ToolFailure):
+        return named
+    found = _audible(hass, named)
+    if len(found) == 1:
+        return found[0]
+    return ToolFailure(
+        f"Several speakers have music: {_names(hass, found)}. "
+        "Ask the user which one to move."
+    )
+
+
 def _source_player(
     hass: HomeAssistant,
     config: RunnableConfig,
@@ -320,7 +361,7 @@ def _source_player(
 ) -> str | ToolFailure:
     """Return the speaker to move the music from; ``target`` if already there."""
     if from_player:
-        return _pick_player(hass, config, from_player, None)
+        return _named_source(hass, config, from_player)
     everyone = _players(hass)
     on = _playing(hass, everyone) or _paused(hass, everyone)
     # The target last, so that a group it is in is offered by another speaker.
@@ -388,15 +429,18 @@ async def play_music(  # noqa: D417, PLR0913
     spelling (Queen, not квин).
 
     Args:
-        query: What to play: a song, album, artist, playlist, station or genre.
-        media_type: The kind of thing query names, when the user said.
+        query: What to play: a song, album, artist, playlist, station, genre or
+            mood. Only the name, without words such as "something like".
+        media_type: The kind of thing query is. Always give it for a genre or a
+            mood ("playlist") and for a band or singer on their own ("artist"):
+            without it, one song with a matching title may play.
         artist: The artist of the song or album named in query.
         player: Speaker or speaker group name, only when the user named one.
         area: Room name, only when the user named one.
         floor: Floor name, only when the user named a floor.
         when: "now" replaces what plays, "next" queues it next, "last" at the end.
         shuffle: Play in random order.
-        similar: Keep going with similar music.
+        similar: True for music like query, or to keep going with similar music.
 
     """
     hass = _hass(config)
@@ -404,6 +448,8 @@ async def play_music(  # noqa: D417, PLR0913
     target = _pick_player(hass, config, player, area, adds=when != "now")
     if isinstance(target, ToolFailure):
         return target
+    if similar:
+        query = _LIKE_PREFIX.sub("", query) or query
     optional = {"media_type": media_type, "artist": artist, "shuffle": shuffle}
     data = {
         "entity_id": target,
@@ -431,6 +477,32 @@ def _item_label(item: dict[str, Any] | None) -> str | None:
     return sanitize_tool_text(f"{title} by {by}" if by else str(title))
 
 
+async def _read_queue(config: RunnableConfig, speaker: str) -> dict[str, Any] | None:
+    """Return what the speaker's queue holds, or None when there is nothing."""
+    hass = _hass(config)
+    try:
+        response = await _call(
+            config, "get_queue", {"entity_id": speaker}, response=True
+        )
+    except HomeAssistantError as err:
+        if err.translation_key == "no_active_queue":
+            return None
+        raise
+    queue = (response or {}).get(speaker) or {}
+    if not (current := _item_label(queue.get("current_item"))):
+        return None
+    state = _state(hass, speaker)
+    answer: dict[str, Any] = {"speaker": _name(hass, speaker), "state": state}
+    if state in (STATE_PLAYING, STATE_PAUSED):
+        answer["current"] = current
+        answer["next"] = _item_label(queue.get("next_item"))
+    else:
+        # A stopped queue keeps its last track: it is not what plays now.
+        answer["current"] = None
+        answer["last_played"] = current
+    return answer
+
+
 @tool(parse_docstring=True)
 async def get_music_queue(  # noqa: D417
     player: str | None = None,
@@ -455,29 +527,19 @@ async def get_music_queue(  # noqa: D417
         if not (player or area) and not _playing(hass, _players(hass)):
             return "Nothing is playing."
         return target
-    nothing = f"Nothing from Music Assistant is playing on {_name(hass, target)}."
     try:
-        response = await _call(
-            config, "get_queue", {"entity_id": target}, response=True
-        )
+        answers = [
+            answer
+            for speaker in _audible(hass, target)
+            if (answer := await _read_queue(config, speaker))
+        ]
     except HomeAssistantError as err:
-        if err.translation_key == "no_active_queue":
-            return nothing
         LOGGER.warning("Could not read the queue of %s: %s", target, err)
         return ToolFailure(f"Could not read the queue: {sanitize_tool_text(str(err))}")
-    queue = (response or {}).get(target) or {}
-    if not (current := _item_label(queue.get("current_item"))):
-        return nothing
-    state = _state(hass, target)
-    answer: dict[str, Any] = {"speaker": _name(hass, target), "state": state}
-    if state in (STATE_PLAYING, STATE_PAUSED):
-        answer["current"] = current
-        answer["next"] = _item_label(queue.get("next_item"))
-    else:
-        # A stopped queue keeps its last track: it is not what plays now.
-        answer["current"] = None
-        answer["last_played"] = current
-    return json.dumps(answer, ensure_ascii=False)
+    if not answers:
+        return f"Nothing from Music Assistant is playing on {_name(hass, target)}."
+    result = answers[0] if len(answers) == 1 else {"speakers": answers}
+    return json.dumps(result, ensure_ascii=False)
 
 
 @tool(parse_docstring=True)

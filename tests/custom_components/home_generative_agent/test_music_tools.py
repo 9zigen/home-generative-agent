@@ -752,3 +752,184 @@ async def test_music_moves_to_a_floor(home: _Home) -> None:
 
     assert result.status == "success", result.content
     assert home.calls[0][1]["entity_id"] == GROUP
+
+
+def _group_of(home: _Home, *members: str) -> None:
+    """Add a group that is idle itself, holding these speakers."""
+    _add_group(home)
+    home.hass.states.async_set(
+        GROUP,
+        "idle",
+        {
+            "friendly_name": "Downstairs",
+            "active_queue": "downstairs",
+            "group_members": list(members),
+        },
+    )
+
+
+@pytest.mark.parametrize("state", ["playing", "paused"])
+async def test_an_idle_group_reports_its_speakers(home: _Home, state: str) -> None:
+    _group_of(home, KITCHEN_POD, LIVING)
+    home.set(LIVING, state, queue=LIVING)
+
+    result = await home.run("get_music_queue", floor="Нижний этаж")
+
+    assert home.calls == [("get_queue", {"entity_id": LIVING})]
+    answer = json.loads(result.content)
+    assert answer["speaker"] == "Living speaker"
+    assert answer["state"] == state
+
+
+async def test_a_groups_speakers_with_different_music_are_all_told(
+    home: _Home,
+) -> None:
+    _group_of(home, KITCHEN_POD, LIVING)
+    home.set(LIVING, "playing", queue=LIVING)
+    home.set(KITCHEN_POD, "playing", queue=KITCHEN_POD)
+
+    result = await home.run("get_music_queue", player="Downstairs")
+
+    speakers = json.loads(result.content)["speakers"]
+    assert [a["speaker"] for a in speakers] == ["HomePod", "Living speaker"]
+
+
+async def test_a_speaker_hidden_from_assist_is_not_told(home: _Home) -> None:
+    _group_of(home, KITCHEN_POD, LIVING)
+    home.set(LIVING, "playing", queue=LIVING)
+    async_expose_entity(home.hass, "conversation", LIVING, False)  # noqa: FBT003
+
+    await home.run("get_music_queue", player="Downstairs")
+
+    assert home.calls == [("get_queue", {"entity_id": GROUP})]
+
+
+async def test_music_moves_from_a_group_one_speaker_plays_for(home: _Home) -> None:
+    _group_of(home, KITCHEN_POD, LIVING)
+    home.set(KITCHEN_POD, "playing", queue=KITCHEN_POD)
+
+    result = await home.run(
+        "transfer_music", from_player="Downstairs", to_player="Living speaker"
+    )
+
+    assert result.status == "success", result.content
+    assert home.calls[0][1]["source_player"] == KITCHEN_POD
+
+
+async def test_moving_from_a_group_with_two_queues_asks_which(home: _Home) -> None:
+    _group_of(home, KITCHEN_POD, LIVING)
+    home.set(LIVING, "playing", queue=LIVING)
+    home.set(KITCHEN_POD, "playing", queue=KITCHEN_POD)
+
+    result = await home.run(
+        "transfer_music", from_player="Downstairs", to_player="Nest Hub"
+    )
+
+    assert result.status == "error"
+    assert "Several speakers have music" in result.content
+    assert home.calls == []
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Something like Queen",
+        "songs similar to Queen",
+        "similar to Queen",
+        "что-нибудь похожее на Queen",
+        "похожее на Queen",
+    ],
+)
+async def test_only_the_name_is_searched_for_similar_music(
+    home: _Home, query: str
+) -> None:
+    await home.run("play_music", query=query, similar=True)
+
+    assert home.calls[0][1]["media_id"] == "Queen"
+    assert home.calls[0][1]["radio_mode"] is True
+
+
+@pytest.mark.parametrize(
+    ("query", "similar"),
+    [("Something Like That", False), ("Like a Prayer", True)],
+)
+async def test_a_title_that_looks_like_the_words_is_kept(
+    home: _Home,
+    query: str,
+    similar: bool,  # noqa: FBT001
+) -> None:
+    await home.run("play_music", query=query, similar=similar)
+
+    assert home.calls[0][1]["media_id"] == query
+
+
+async def test_a_group_playing_its_own_music_is_read_itself(home: _Home) -> None:
+    _group_of(home, KITCHEN_POD, LIVING)
+    home.set(GROUP, "playing", queue=GROUP)
+    home.hass.states.async_set(
+        GROUP,
+        "playing",
+        {
+            "friendly_name": "Downstairs",
+            "active_queue": "downstairs",
+            "group_members": [KITCHEN_POD, LIVING],
+        },
+    )
+    for member in (KITCHEN_POD, LIVING):
+        home.set(member, "playing", queue=GROUP)
+
+    await home.run("get_music_queue", player="Downstairs")
+
+    assert home.calls == [("get_queue", {"entity_id": GROUP})]
+
+
+async def test_a_playing_speaker_comes_before_a_paused_one(home: _Home) -> None:
+    _group_of(home, KITCHEN_POD, LIVING)
+    home.set(KITCHEN_POD, "paused", queue=KITCHEN_POD)
+    home.set(LIVING, "playing", queue=LIVING)
+
+    await home.run("get_music_queue", player="Downstairs")
+
+    assert home.calls == [("get_queue", {"entity_id": LIVING})]
+
+
+async def test_speakers_sharing_a_queue_are_told_once(home: _Home) -> None:
+    _group_of(home, KITCHEN_POD, LIVING)
+    home.set(KITCHEN_POD, "playing", queue=KITCHEN_HUB)
+    home.set(LIVING, "playing", queue=KITCHEN_HUB)
+
+    result = await home.run("get_music_queue", player="Downstairs")
+
+    assert len(home.calls) == 1
+    assert "speakers" not in json.loads(result.content)
+
+
+async def test_an_unreadable_queue_in_a_group_is_an_error(home: _Home) -> None:
+    _group_of(home, KITCHEN_POD, LIVING)
+    home.set(LIVING, "playing", queue=LIVING)
+    home.fail = "offline"
+
+    result = await home.run("get_music_queue", player="Downstairs")
+
+    assert result.status == "error"
+    assert "Could not read the queue" in result.content
+
+
+async def test_a_named_room_comes_before_a_floor(home: _Home) -> None:
+    _add_group(home)
+
+    await home.run("play_music", query="jazz", area="Living Room", floor="Нижний этаж")
+
+    assert home.calls[0][1]["entity_id"] == LIVING
+
+
+async def test_a_floor_with_several_quiet_speakers_is_asked_about(
+    home: _Home,
+) -> None:
+    _add_floor(home, "Ground", "Living Room", "Kitchen")
+
+    result = await home.run("play_music", query="jazz", floor="Ground")
+
+    assert result.status == "error"
+    assert "Several speakers fit" in result.content
+    assert home.calls == []
