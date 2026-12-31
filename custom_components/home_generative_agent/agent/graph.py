@@ -66,6 +66,8 @@ from custom_components.home_generative_agent.const import (
     EMBEDDING_MODEL_PROMPT_TEMPLATE,
     MAX_AFFIRMATIVE_FOLLOW_UP_WORDS,
     MAX_REFERENTIAL_FOLLOW_UP_WORDS,
+    MUSIC_DEVICE_WORDS_REGEX,
+    MUSIC_QUERY_REGEX,
     NO_REPLY_APOLOGY,
     NO_REPLY_PARTIAL,
     NO_REPLY_REFUSED,
@@ -73,6 +75,7 @@ from custom_components.home_generative_agent.const import (
     OPEN_AS_STATE_REGEX,
     OPEN_COMMAND_CLAUSE_REGEX,
     PAST_SUMMARY_NOTE,
+    PLAY_VERB_REGEX,
     READ_ONLY_STATE_QUERY_REGEX,
     REFERENTIAL_FOLLOW_UP_REGEX,
     SECURITY_AUDIT_INTENT_REGEX,
@@ -2007,6 +2010,47 @@ async def _append_timer_tool(
     return candidates if fetched is None else [*candidates, fetched]
 
 
+def _music_tools_wanted(query: str) -> tuple[str, ...]:
+    """Return the music tools the words of a request call for."""
+    text = query[:_MAX_INTENT_SCAN_CHARS]
+    if re.search(MUSIC_QUERY_REGEX, text):
+        return ("play_music", "get_music_queue", "transfer_music")
+    if not re.search(PLAY_VERB_REGEX, text):
+        return ()
+    return () if re.search(MUSIC_DEVICE_WORDS_REGEX, text) else ("play_music",)
+
+
+async def _append_music_tools(
+    candidates: list[RawTool],
+    store: BaseStore,
+    config: RunnableConfig,
+    query: str,
+    live_tool_ids: set[tuple[str, str]] | None,
+) -> list[RawTool]:
+    """
+    Bind the music tools on a request about music.
+
+    Appended outside the limit like ``add_automation``. They are live only
+    when a Music Assistant player is exposed, so a miss is the normal case.
+    """
+    bound = {t["name"] for t in candidates if t["api_id"] == "hga_local"}
+    options = config.get("configurable", {}).get("options", {})
+    excluded = tool_exclusions(options).get("hga_local", ())
+    for name in _music_tools_wanted(query):
+        if name in bound or is_tool_excluded(name, excluded):
+            continue
+        fetched = await _get_tool_by_name(
+            store,
+            config,
+            name,
+            {"hga_local"} & _get_allowed_api_ids(config),
+            live_tool_ids,
+        )
+        if fetched is not None:
+            candidates = [*candidates, fetched]
+    return candidates
+
+
 # At most this many of the previous turn's tools are kept bound (#920).
 _PRIOR_TURN_TOOLS_MAX = 3
 # At most this many of the tools the previous question ranks best (#1033).
@@ -3796,6 +3840,11 @@ async def _retrieve_tools(  # noqa: PLR0915
 
     # 3h2. Bind the timer tool on a request to act after a delay.
     all_candidates = await _append_timer_tool(
+        all_candidates, store, config, query, live_tool_ids
+    )
+
+    # 3h3. Bind the music tools on a request about music.
+    all_candidates = await _append_music_tools(
         all_candidates, store, config, query, live_tool_ids
     )
 

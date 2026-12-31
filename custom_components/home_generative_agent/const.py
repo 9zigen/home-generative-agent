@@ -1944,6 +1944,23 @@ AUTOMATION_ACTION_KEYWORDS_REGEX = (
     r"disable|toggle|notify|alert|send|announce|broadcast|remind|flash|"
     r"tell|text|warn)\b"
 )
+# Requests the music tools serve (agent/music.py). Their English descriptions
+# rank poorly for "включи джаз", so the words bind them, Russian included. A
+# play verb alone binds play_music: the thing named is often just a name.
+MUSIC_QUERY_REGEX = (
+    r"(?i)\b(?:music|songs?|tracks?|album|playlist|radio|playing)\b"
+    r"|\b(?:музык|песн|песен|трек|альбом|плейлист|радио|джаз)\w*|\bиграет\b"  # noqa: RUF001
+)
+# A play verb aimed at a device ("включи свет") is a switch, not music: the
+# tool would only lengthen the prompt of the commonest commands.
+MUSIC_DEVICE_WORDS_REGEX = (
+    r"(?i)\b(?:свет|ламп|люстр|подсветк|вентилятор|кондиционер|чайник|розетк|"
+    r"обогрев|увлажнител|пылесос|телевизор|lights?\b|lamps?\b|fan\b|plug\b|heater)"
+)
+PLAY_VERB_REGEX = (
+    r"(?i)\b(?:play|put on|включи|включите|поставь|поставьте|сыграй|поиграй|"
+    r"запусти|вруби)\b"
+)
 # A request to do something after a delay ("lock the door in 30 seconds",
 # "turn off the fan after an hour"). Home Assistant runs one through a timer
 # given a command, whose tool's description ("Starts a new timer") ranks far
@@ -2070,9 +2087,15 @@ ACTUATION_TOOL_PREFIXES = (
     "HassWaterHeater",
 )
 
-# The last two are the tools of Home Assistant's admin-only API that change
-# something (#918); the rest of that API only reads.
-ACTUATION_LANGCHAIN_TOOLS = ("alarm_control", "call_action", "reload_config_entry")
+# call_action and reload_config_entry are the tools of Home Assistant's
+# admin-only API that change something (#918); the rest of that API only reads.
+ACTUATION_LANGCHAIN_TOOLS = (
+    "alarm_control",
+    "call_action",
+    "reload_config_entry",
+    "play_music",
+    "transfer_music",
+)
 
 # Said when a turn ends with nothing to say: a model reply with no text and no
 # tool call, or a turn that committed no reply at all (#946).

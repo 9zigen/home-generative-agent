@@ -1,0 +1,373 @@
+# ruff: noqa: S101
+"""The Music Assistant tools: which speaker they act on, and when they are offered."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from homeassistant.components.homeassistant.exposed_entities import (
+    async_expose_entity,
+)
+from homeassistant.core import Context, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.setup import async_setup_component
+from langchain_core.runnables import RunnableLambda
+from pytest_homeassistant.common import MockConfigEntry
+
+from custom_components.home_generative_agent.agent.graph import (
+    _music_tools_wanted,
+    _retrieve_tools,
+    _run_langchain_tool,
+)
+from custom_components.home_generative_agent.agent.music import (
+    MUSIC_TOOLS,
+    music_available,
+)
+
+if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant, ServiceCall
+
+LIVING = "media_player.living_room"
+KITCHEN_HUB = "media_player.kitchen_hub"
+KITCHEN_POD = "media_player.kitchen_pod"
+
+
+class _Home:
+    """Three Music Assistant speakers, a satellite in the living room."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.satellite = ""
+        self.fail: str | None = None
+
+    async def setup(self) -> None:
+        hass = self.hass
+        await async_setup_component(hass, "homeassistant", {})
+        areas = ar.async_get(hass)
+        living = areas.async_create("Living Room").id
+        kitchen = areas.async_create("Kitchen").id
+        for entity_id, name, area in (
+            (LIVING, "Living speaker", living),
+            (KITCHEN_HUB, "Nest Hub", kitchen),
+            (KITCHEN_POD, "HomePod", kitchen),
+        ):
+            self.add(entity_id, name, area)
+
+        entry = MockConfigEntry(domain="test")
+        entry.add_to_hass(hass)
+        device = dr.async_get(hass).async_get_or_create(
+            config_entry_id=entry.entry_id, identifiers={("test", "satellite")}
+        )
+        dr.async_get(hass).async_update_device(device.id, area_id=living)
+        self.satellite = device.id
+
+        async def handle(call: ServiceCall) -> dict[str, Any] | None:
+            if self.fail:
+                raise HomeAssistantError(self.fail)
+            self.calls.append((call.service, dict(call.data)))
+            if call.service != "get_queue":
+                return None
+            return {
+                call.data["entity_id"]: {
+                    "current_item": {
+                        "name": "x",
+                        "media_item": {
+                            "name": "So What",
+                            "artists": [{"name": "Miles Davis"}],
+                        },
+                    },
+                    "next_item": None,
+                }
+            }
+
+        for service in ("play_media", "transfer_queue"):
+            hass.services.async_register("music_assistant", service, handle)
+        hass.services.async_register(
+            "music_assistant",
+            "get_queue",
+            handle,
+            supports_response=SupportsResponse.ONLY,
+        )
+
+    def add(
+        self, entity_id: str, name: str, area: str | None, *, expose: bool = True
+    ) -> None:
+        domain, object_id = entity_id.split(".")
+        registry = er.async_get(self.hass)
+        registry.async_get_or_create(
+            domain,
+            "music_assistant",
+            object_id,
+            suggested_object_id=object_id,
+            original_name=name,
+        )
+        registry.async_update_entity(entity_id, area_id=area)
+        async_expose_entity(self.hass, "conversation", entity_id, expose)
+        self.set(entity_id, "idle", name)
+
+    def set(self, entity_id: str, state: str, name: str | None = None) -> None:
+        old = self.hass.states.get(entity_id)
+        self.hass.states.async_set(
+            entity_id,
+            state,
+            {"friendly_name": name or (old.name if old else entity_id)},
+        )
+
+    async def run(self, tool: str, *, device: str | None = "", **args: Any) -> Any:
+        llm_context = SimpleNamespace(
+            device_id=self.satellite if device == "" else device, context=Context()
+        )
+        config: Any = {
+            "configurable": {
+                "hass": self.hass,
+                "ha_llm_api": SimpleNamespace(
+                    apis={"assist": SimpleNamespace(llm_context=llm_context)}
+                ),
+            }
+        }
+
+        async def node(_: None) -> Any:
+            return await _run_langchain_tool(
+                tool,
+                {"name": tool, "args": args, "id": "1", "type": "tool_call"},
+                MUSIC_TOOLS,
+                MagicMock(),
+                config,
+            )
+
+        # As in the graph, where the run's config reaches the tool from its node.
+        return await RunnableLambda(node).ainvoke(None, config=config)
+
+
+@pytest.fixture
+async def home(hass: HomeAssistant) -> _Home:
+    house = _Home(hass)
+    await house.setup()
+    return house
+
+
+async def test_plays_in_the_satellites_room(home: _Home) -> None:
+    result = await home.run("play_music", query="Queen", media_type="artist")
+
+    assert result.status == "success", result.content
+    assert home.calls == [
+        (
+            "play_media",
+            {
+                "entity_id": LIVING,
+                "media_id": "Queen",
+                "media_type": "artist",
+                "enqueue": "replace",
+                "radio_mode": False,
+            },
+        )
+    ]
+
+
+async def test_a_named_speaker_wins_and_the_song_is_queued(home: _Home) -> None:
+    result = await home.run(
+        "play_music", query="So What", player="Nest Hub", when="last", similar=True
+    )
+
+    assert result.status == "success", result.content
+    data = home.calls[0][1]
+    assert data["entity_id"] == KITCHEN_HUB
+    assert data["enqueue"] == "add"
+    assert data["radio_mode"] is True
+
+
+async def test_an_alias_names_a_speaker(home: _Home) -> None:
+    er.async_get(home.hass).async_update_entity(KITCHEN_POD, aliases=["колонка"])
+
+    await home.run("play_music", query="jazz", player="колонка")
+
+    assert home.calls[0][1]["entity_id"] == KITCHEN_POD
+
+
+async def test_a_room_with_two_idle_speakers_is_asked_about(home: _Home) -> None:
+    result = await home.run("play_music", query="jazz", area="Kitchen")
+
+    assert result.status == "error"
+    assert "Nest Hub" in result.content
+    assert "HomePod" in result.content
+    assert home.calls == []
+
+
+async def test_the_playing_speaker_of_a_room_is_picked(home: _Home) -> None:
+    home.set(KITCHEN_POD, "playing")
+
+    await home.run("play_music", query="jazz", player="Kitchen")
+
+    assert home.calls[0][1]["entity_id"] == KITCHEN_POD
+
+
+async def test_an_unexposed_speaker_is_never_used(home: _Home) -> None:
+    async_expose_entity(home.hass, "conversation", KITCHEN_HUB, False)  # noqa: FBT003
+
+    result = await home.run("play_music", query="jazz", player="Nest Hub")
+
+    assert result.status == "error"
+    assert home.calls == []
+
+
+async def test_an_unreachable_speaker_is_not_used(home: _Home) -> None:
+    home.set(LIVING, "unavailable")
+
+    result = await home.run("play_music", query="jazz")
+
+    assert result.status == "error"
+    assert "Not reachable" in result.content
+    assert home.calls == []
+
+
+async def test_music_assistants_refusal_is_a_failure(home: _Home) -> None:
+    home.fail = "Could not resolve ['zzz'] to playable media item"
+
+    result = await home.run("play_music", query="zzz")
+
+    assert result.status == "error"
+    assert "Could not resolve" in result.content
+
+
+async def test_queue_is_read_from_the_speaker_that_plays(home: _Home) -> None:
+    home.set(KITCHEN_HUB, "playing")
+
+    result = await home.run("get_music_queue")
+
+    assert result.status == "success", result.content
+    assert json.loads(result.content) == {
+        "speaker": "Nest Hub",
+        "state": "playing",
+        "current": "So What by Miles Davis",
+        "next": None,
+    }
+
+
+async def test_music_moves_to_the_satellites_room(home: _Home) -> None:
+    home.set(KITCHEN_HUB, "playing")
+
+    result = await home.run("transfer_music")
+
+    assert result.status == "success", result.content
+    assert home.calls == [
+        (
+            "transfer_queue",
+            {"entity_id": LIVING, "source_player": KITCHEN_HUB, "auto_play": True},
+        )
+    ]
+
+
+async def test_nothing_to_move(home: _Home) -> None:
+    result = await home.run("transfer_music", to_player="HomePod")
+
+    assert result.status == "error"
+    assert home.calls == []
+
+
+async def test_offered_only_with_an_exposed_player(hass: HomeAssistant) -> None:
+    home = _Home(hass)
+    await home.setup()
+    assert music_available(hass)
+
+    for entity_id in (LIVING, KITCHEN_HUB, KITCHEN_POD):
+        async_expose_entity(hass, "conversation", entity_id, False)  # noqa: FBT003
+
+    assert not music_available(hass)
+
+
+@pytest.mark.parametrize(
+    ("query", "wanted"),
+    [
+        ("Включи Queen", ("play_music",)),
+        ("поставь что-нибудь спокойное", ("play_music",)),
+        ("Play some Miles Davis", ("play_music",)),
+        ("Включи джаз", ("play_music", "get_music_queue", "transfer_music")),
+        ("Что сейчас играет?", ("play_music", "get_music_queue", "transfer_music")),
+        (
+            "Перенеси музыку на кухню",
+            ("play_music", "get_music_queue", "transfer_music"),
+        ),
+        ("Lock the garage door", ()),
+        ("Какая температура на кухне?", ()),
+        ("Проверь радиатор", ()),
+        ("Включи свет на кухне", ()),
+        ("turn on the light and put on the fan", ()),
+    ],
+)
+def test_words_that_call_for_music(query: str, wanted: tuple[str, ...]) -> None:
+    assert _music_tools_wanted(query) == wanted
+
+
+@pytest.mark.parametrize(
+    ("live", "excluded", "bound"),
+    [(True, [], True), (False, [], False), (True, ["play_music"], False)],
+)
+async def test_bound_on_a_music_request_only_where_allowed(
+    live: bool,  # noqa: FBT001
+    excluded: list[str],
+    bound: bool,  # noqa: FBT001
+) -> None:
+    """Ranking finds nothing for Russian words, so the words bind the tool."""
+    item = MagicMock()
+    item.value = {
+        "name": "play_music",
+        "api_id": "hga_local",
+        "description": "Play music",
+        "parameters": "{}",
+        "is_actuation": True,
+    }
+    # Ranking finds another tool only, so the keyword fallback stays out of it.
+    other = MagicMock()
+    other.value = {**item.value, "name": "other", "api_id": "assist"}
+    other.score = 0.5
+    store = MagicMock()
+    store.asearch = AsyncMock(return_value=[other])
+
+    async def aget(_namespace: Any, key: str = "", **_kwargs: Any) -> Any:
+        return item if key == "hga_local::play_music" else None
+
+    store.aget = AsyncMock(side_effect=aget)
+    config: Any = {
+        "configurable": {
+            "options": {
+                "llm_hass_api": ["assist"],
+                "tool_exclusions": {"hga_local": excluded},
+            },
+            "tool_index_ready": True,
+            "langchain_tools": MUSIC_TOOLS if live else {},
+            "ha_llm_api": MagicMock(
+                apis={
+                    "assist": SimpleNamespace(
+                        tools=[
+                            SimpleNamespace(
+                                name="other",
+                                description="x",
+                                parameters={"type": "object", "properties": {}},
+                            )
+                        ],
+                        custom_serializer=None,
+                    )
+                }
+            ),
+        }
+    }
+    state: Any = {
+        "messages": [MagicMock(content="Включи Queen")],
+        "summary": "",
+        "chat_model_usage_metadata": {},
+        "messages_to_remove": [],
+        "selected_tools": [],
+        "tool_routing_map": {},
+    }
+
+    result = await _retrieve_tools(state, config, store=store)
+
+    assert ("play_music" in result["tool_routing_map"]) is bound

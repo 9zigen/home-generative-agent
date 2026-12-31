@@ -91,6 +91,7 @@ from .agent.indirect_pin import (
     is_remote_home_assistant,
     remote_house_name,
 )
+from .agent.music import MUSIC_TOOLS, music_available
 from .agent.pin_messages import (
     describe_failed_targets,
     describe_pending_action,
@@ -1828,6 +1829,8 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
             langchain_tools["add_automation"] = add_automation
         if self._network_audit_available():
             langchain_tools["audit_home_security"] = audit_home_security
+        if music_available(self.hass):
+            langchain_tools.update(MUSIC_TOOLS)
         tools.extend(langchain_tools.values())
 
         return tools, langchain_tools
@@ -3464,6 +3467,8 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
             local_tools["add_automation"] = add_automation
         if self._network_audit_available():
             local_tools["audit_home_security"] = audit_home_security
+        if music_available(self.hass):
+            local_tools.update(MUSIC_TOOLS)
         for t_name, t_func in local_tools.items():
             # Recorded up front for the same reason as the provider loop: a
             # tool that fails to serialize is still live, not evictable.
