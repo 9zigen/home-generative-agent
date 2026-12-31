@@ -73,6 +73,19 @@ their own. See [RELEASING.md](RELEASING.md).
 - **Sentinel's setup form names things the way Home Assistant shows them.** The help text said `sentinel_set_autonomy_level` and `autonomy_level` where Home Assistant shows the **Set sentinel autonomy level** action and the **Autonomy level** attribute of the Sentinel Health sensor, the plug action option ended in `(switch.turn_off)`, and the explanation-language help listed internal field names. In English, Czech, Simplified Chinese, Russian and Turkish.
 - **Previewing a rule that compares a sensor with its average no longer always says it would not trigger** ([#1273](https://github.com/goruck/home-generative-agent/issues/1273)). The `preview_rule_proposal` service checked "unusual value" and "unusual for the time of day" rules without the stored averages, so it answered `would_trigger: false` whatever the sensor read. It now compares as a live run does, weekday patterns included. With no average to compare with, it answers `status: baseline_unavailable` and says whether baselines are off or the average is not ready.
 
+## [3.47.0-alab.6] - 2026-12-31
+
+Fork release: 3.47.0-alab.5 plus one fix.
+
+### Fixed
+
+- The reply when a command runs out of tries is now short ("That didn't work.
+  Try saying it differently.") and in Home Assistant's language (Russian,
+  Czech, Simplified Chinese or English). It was always English. An
+  automation's refusal quoted under it stays in English.
+- The model is now asked to say it has no suitable tool in the language of the
+  request.
+
 ## [3.47.0-alab.5] - 2026-12-30
 
 Fork release: 3.47.0-alab.4 plus one fix.
