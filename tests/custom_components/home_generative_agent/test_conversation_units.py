@@ -1311,6 +1311,26 @@ async def test_index_tools_fast_path_all_live_keys_hashed() -> None:
 
 
 @pytest.mark.asyncio
+async def test_index_tools_adds_music_tools_exposed_after_startup() -> None:
+    """A speaker exposed after the startup pass gets the tools indexed (#554)."""
+    entity = _index_entity()
+    rd = _index_runtime_data(tool_content_hashes={"assist::HassCancelAllTimers": "h1"})
+
+    with (
+        patch(f"{_CONV}.music_available", return_value=True),
+        patch.object(
+            entity, "_async_discover_local_tools", new=AsyncMock()
+        ) as local_mock,
+        patch(f"{_CONV}.async_dispatcher_send"),
+    ):
+        await entity._async_index_tools(
+            MagicMock(), rd, _loaded_llm_api("HassCancelAllTimers")
+        )
+
+    local_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_index_tools_delta_missing_key_indexes_inline() -> None:
     """A live tool missing from the index is indexed inline from loaded APIs."""
     entity = _index_entity()

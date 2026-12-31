@@ -3565,6 +3565,7 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
             return
         inline_delta = False
         missing_keys: set[str] = set()
+        local_missing: set[str] = set()
         if runtime_data.tool_index_ready:
             if llm_api is None:
                 return
@@ -3581,6 +3582,13 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
                 for api_id in self._renamed_houses(llm_api, runtime_data)
                 for tool in llm_api.apis[api_id].tools
             }
+            # The music tools appear when a speaker is exposed, or once Music
+            # Assistant has loaded: either can come after the startup pass.
+            if music_available(self.hass):
+                local_missing = {
+                    tool_index_key("hga_local", name) for name in MUSIC_TOOLS
+                } - runtime_data.tool_content_hashes.keys()
+                missing_keys |= local_missing
             if not missing_keys:
                 return
             inline_delta = True
@@ -3602,8 +3610,8 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
                 # Source definitions from the APIs already loaded for this turn:
                 # the tools are in hand, so no second llm.async_get_api round
                 # trip (whose failure would leave the key unindexed and re-fire
-                # discovery every turn). Local tools cannot be missing here —
-                # they are not device-gated and were indexed at startup.
+                # discovery every turn). The only local tools that can be
+                # missing here are the music ones.
                 for api_id, api_instance in llm_api.apis.items():
                     try:
                         self._queue_api_instance_tools(
@@ -3618,6 +3626,11 @@ class HGAConversationEntity(conversation.ConversationEntity, AbstractConversatio
                         _LOGGER.warning(
                             "Failed to queue tools of loaded API %s: %s", api_id, err
                         )
+                if local_missing:
+                    # Hash-guarded: only what is new or changed is written.
+                    await self._async_discover_local_tools(
+                        runtime_data, index_tasks, new_hashes, seen_keys
+                    )
             else:
                 # An admin-only API loads only for an admin's turn (#918), and
                 # this pass may have no user at all. Its tools are indexed by

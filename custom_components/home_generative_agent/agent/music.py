@@ -103,6 +103,17 @@ def _matching(
     hass: HomeAssistant, *, name: str | None = None, area: str | None = None
 ) -> list[str]:
     """Return the players Home Assistant matches by name, alias or area."""
+    found = _match(hass, name=name, area=area)
+    # Home Assistant lists a speaker's names with commas, and the model may send
+    # the whole list: then every name in it must mean the same speaker.
+    if not found and name and "," in name:
+        names = [part.strip() for part in name.split(",") if part.strip()]
+        matches = [set(_match(hass, name=part, area=area)) for part in names]
+        found = sorted(set.intersection(*matches)) if matches else []
+    return found
+
+
+def _match(hass: HomeAssistant, *, name: str | None, area: str | None) -> list[str]:
     result = intent.async_match_targets(
         hass,
         intent.MatchTargetsConstraints(
@@ -119,19 +130,22 @@ def _matching(
     return [state.entity_id for state in result.states if state.entity_id in ours]
 
 
-def _pick_player(  # noqa: PLR0911
+def _pick_player(  # noqa: PLR0911, PLR0913
     hass: HomeAssistant,
     config: RunnableConfig,
     player: str | None,
     area: str | None,
     *,
     follow_music: bool = False,
+    adds: bool = False,
 ) -> str | ToolFailure:
     """
     Return the player a request means, or why it cannot be told.
 
     A named speaker or room wins. Without one it is the asking satellite's
-    room, then the only speaker there is, or the only one playing. With
+    room, or the only speaker there is. With no speaker in the room it is
+    asked about: taking the one that plays would replace another room's music.
+    Only a request that ``adds`` to what plays goes there. With
     ``follow_music`` the speaker that is playing comes before the room.
     """
     everyone = _players(hass)
@@ -152,7 +166,16 @@ def _pick_player(  # noqa: PLR0911
             return playing[0]
         context = _llm_context(config)
         room = _room_of(hass, getattr(context, "device_id", None))
-        found = (_matching(hass, area=room) if room else []) or everyone
+        found = _matching(hass, area=room) if room else []
+        if not found:
+            if len(everyone) > 1:
+                if adds and len(playing) == 1:
+                    return playing[0]
+                return ToolFailure(
+                    f"No speaker in this room. Speakers: {_names(hass, everyone)}. "
+                    "Ask the user which one."
+                )
+            found = everyone
     if not found:
         return ToolFailure(
             f"No speaker matches '{sanitize_tool_text(player or area or '')}'. "
@@ -230,7 +253,7 @@ async def play_music(  # noqa: D417, PLR0913
 
     """
     hass = _hass(config)
-    target = _pick_player(hass, config, player, area)
+    target = _pick_player(hass, config, player, area, adds=when != "now")
     if isinstance(target, ToolFailure):
         return target
     data: dict[str, Any] = {
@@ -282,6 +305,8 @@ async def get_music_queue(  # noqa: D417
     hass = _hass(config)
     target = _pick_player(hass, config, player, area, follow_music=True)
     if isinstance(target, ToolFailure):
+        if not (player or area) and not _in_state(hass, _players(hass), STATE_PLAYING):
+            return "Nothing is playing."
         return target
     state = hass.states.get(target)
     nothing = f"Nothing from Music Assistant is playing on {_name(hass, target)}."
@@ -290,8 +315,10 @@ async def get_music_queue(  # noqa: D417
             hass, config, "get_queue", {"entity_id": target}, response=True
         )
     except HomeAssistantError as err:
-        LOGGER.debug("No Music Assistant queue for %s: %s", target, err)
-        return nothing
+        if err.translation_key == "no_active_queue":
+            return nothing
+        LOGGER.warning("Could not read the queue of %s: %s", target, err)
+        return ToolFailure(f"Could not read the queue: {sanitize_tool_text(str(err))}")
     queue = (response or {}).get(target) or {}
     if not (current := _item_label(queue.get("current_item"))):
         return nothing
@@ -307,7 +334,7 @@ async def get_music_queue(  # noqa: D417
 
 
 @tool(parse_docstring=True)
-async def transfer_music(  # noqa: D417
+async def transfer_music(  # noqa: D417, PLR0911
     to_player: str | None = None,
     to_area: str | None = None,
     from_player: str | None = None,
@@ -334,6 +361,8 @@ async def transfer_music(  # noqa: D417
     else:
         others = [e for e in _players(hass) if e != target]
         playing = _in_state(hass, others, STATE_PLAYING)
+        if not playing and _in_state(hass, [target], STATE_PLAYING):
+            return ToolFailure(f"The music is already on {_name(hass, target)}.")
         if len(playing) != 1:
             return ToolFailure(
                 f"Several speakers are playing: {_names(hass, playing)}. "

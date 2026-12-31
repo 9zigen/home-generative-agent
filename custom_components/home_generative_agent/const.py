@@ -1948,18 +1948,24 @@ AUTOMATION_ACTION_KEYWORDS_REGEX = (
 # rank poorly for "включи джаз", so the words bind them, Russian included. A
 # play verb alone binds play_music: the thing named is often just a name.
 MUSIC_QUERY_REGEX = (
-    r"(?i)\b(?:music|songs?|tracks?|album|playlist|radio|playing)\b"
-    r"|\b(?:музык|песн|песен|трек|альбом|плейлист|радио|джаз)\w*|\bиграет\b"  # noqa: RUF001
+    r"(?i)\b(?:music|songs?|tracks?|album|playlist|radio|playing|queue)\b"
+    r"|\b(?:музык|песн|песен|альбом|плейлист|радиостанци|джаз)\w*"
+    r"|\b(?:трек(?:а|и|у|ов|ом|ами|е)?|радио|очеред(?:ь|и|ью)|играет)\b"  # noqa: RUF001
 )
 # A play verb aimed at a device ("включи свет") is a switch, not music: the
-# tool would only lengthen the prompt of the commonest commands.
+# tool would only lengthen the prompt of the commonest commands. Whole words
+# only, so that a name such as Светлана is not read as a light.
 MUSIC_DEVICE_WORDS_REGEX = (
-    r"(?i)\b(?:свет|ламп|люстр|подсветк|вентилятор|кондиционер|чайник|розетк|"
-    r"обогрев|увлажнител|пылесос|телевизор|lights?\b|lamps?\b|fan\b|plug\b|heater)"
+    r"(?i)\b(?:свет(?:а|у|ом)?|светильник(?:а|и|ов)?|ламп(?:а|у|ы|е|очк\w*)?|"  # noqa: RUF001
+    r"люстр(?:а|у|ы)|подсветк(?:а|у|и)|вентилятор(?:а|ы)?|кондиционер(?:а|ы)?|"  # noqa: RUF001
+    r"чайник(?:а)?|розетк(?:а|у|и)|обогрев(?:а|атель|атели)?|увлажнител(?:ь|и)|"  # noqa: RUF001
+    r"пылесос(?:а)?|телевизор(?:а|ы)?|таймер(?:а|ы)?|будильник(?:а|и)?)\b"  # noqa: RUF001
+    r"|\bput on the (?:\w+ ){0,2}(?:lights?|lamps?|fan|plug|heater)\b"
 )
 PLAY_VERB_REGEX = (
-    r"(?i)\b(?:play|put on|включи|включите|поставь|поставьте|сыграй|поиграй|"
-    r"запусти|вруби)\b"
+    r"(?i)\b(?:play|put on|listen to|включ(?:и|ите|ить|ай|айте)|"
+    r"постав(?:ь|ьте|ить)|сыграй(?:те)?|сыграть|поиграй(?:те)?|послушать|"
+    r"послушаем|запусти(?:те|ть)?|вруби(?:те|ть)?)\b"
 )
 # A request to do something after a delay ("lock the door in 30 seconds",
 # "turn off the fan after an hour"). Home Assistant runs one through a timer

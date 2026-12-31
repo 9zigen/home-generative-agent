@@ -46,7 +46,7 @@ class _Home:
         self.hass = hass
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.satellite = ""
-        self.fail: str | None = None
+        self.fail: str | HomeAssistantError | None = None
 
     async def setup(self) -> None:
         hass = self.hass
@@ -70,6 +70,8 @@ class _Home:
         self.satellite = device.id
 
         async def handle(call: ServiceCall) -> dict[str, Any] | None:
+            if isinstance(self.fail, HomeAssistantError):
+                raise self.fail
             if self.fail:
                 raise HomeAssistantError(self.fail)
             self.calls.append((call.service, dict(call.data)))
@@ -298,6 +300,21 @@ async def test_offered_only_with_an_exposed_player(hass: HomeAssistant) -> None:
         ("Lock the garage door", ()),
         ("Какая температура на кухне?", ()),
         ("Проверь радиатор", ()),
+        ("Где сейчас трекер Платона?", ()),
+        ("Что дальше в очереди?", ("play_music", "get_music_queue", "transfer_music")),
+        (
+            "Добавь в очередь Queen",
+            ("play_music", "get_music_queue", "transfer_music"),
+        ),
+        ("Add Numb to the queue", ("play_music", "get_music_queue", "transfer_music")),
+        ("Можешь включить Queen?", ("play_music",)),
+        ("Хочу послушать Queen", ("play_music",)),
+        ("Включи Светлану Лободу", ("play_music",)),
+        ("Play Northern Lights", ("play_music",)),
+        ("Включи свет", ()),
+        ("включите лампу", ()),
+        ("поставь таймер на пять минут", ()),
+        ("put on the kitchen light", ()),
         ("Включи свет на кухне", ()),
         ("turn on the light and put on the fan", ()),
     ],
@@ -371,3 +388,93 @@ async def test_bound_on_a_music_request_only_where_allowed(
     result = await _retrieve_tools(state, config, store=store)
 
     assert ("play_music" in result["tool_routing_map"]) is bound
+
+
+async def test_a_room_without_a_speaker_is_asked_about(home: _Home) -> None:
+    home.set(KITCHEN_HUB, "playing")
+
+    result = await home.run("play_music", query="Queen", device=None)
+
+    assert result.status == "error"
+    assert "Ask the user which one" in result.content
+    assert home.calls == []
+
+
+async def test_a_song_is_added_where_music_plays(home: _Home) -> None:
+    home.set(KITCHEN_HUB, "playing")
+
+    await home.run("play_music", query="Numb", when="last", device=None)
+
+    assert home.calls[0][1]["entity_id"] == KITCHEN_HUB
+
+
+async def test_the_only_speaker_needs_no_room(home: _Home) -> None:
+    for entity_id in (KITCHEN_HUB, KITCHEN_POD):
+        async_expose_entity(home.hass, "conversation", entity_id, False)  # noqa: FBT003
+
+    await home.run("play_music", query="Queen", device=None)
+
+    assert home.calls[0][1]["entity_id"] == LIVING
+
+
+async def test_moving_here_without_a_room_asks_where(home: _Home) -> None:
+    home.set(KITCHEN_HUB, "playing")
+
+    result = await home.run("transfer_music", device=None)
+
+    assert result.status == "error"
+    assert "Ask the user which one" in result.content
+
+
+async def test_moving_to_the_speaker_that_already_plays(home: _Home) -> None:
+    home.set(LIVING, "playing")
+
+    result = await home.run("transfer_music")
+
+    assert "already on" in result.content
+    assert home.calls == []
+
+
+async def test_nothing_plays_and_no_room_to_ask_about(home: _Home) -> None:
+    result = await home.run("get_music_queue", device=None)
+
+    assert result.status == "success"
+    assert result.content == "Nothing is playing."
+
+
+async def test_a_whole_list_of_names_is_one_speaker(home: _Home) -> None:
+    er.async_get(home.hass).async_update_entity(
+        KITCHEN_POD, aliases=[er.COMPUTED_NAME, "колонка"]
+    )
+
+    result = await home.run("play_music", query="jazz", player="HomePod, колонка")
+
+    assert result.status == "success", result.content
+    assert home.calls[0][1]["entity_id"] == KITCHEN_POD
+
+
+async def test_a_list_naming_two_speakers_is_refused(home: _Home) -> None:
+    result = await home.run("play_music", query="jazz", player="HomePod, Nest Hub")
+
+    assert result.status == "error"
+    assert home.calls == []
+
+
+@pytest.mark.parametrize(
+    ("key", "status", "said"),
+    [
+        ("no_active_queue", "success", "Nothing from Music Assistant"),
+        ("offset_needs_limit", "error", "Could not read the queue"),
+    ],
+)
+async def test_only_an_empty_queue_reads_as_silence(
+    home: _Home, key: str, status: str, said: str
+) -> None:
+    home.fail = HomeAssistantError(
+        translation_domain="music_assistant", translation_key=key
+    )
+
+    result = await home.run("get_music_queue")
+
+    assert result.status == status
+    assert said in result.content
