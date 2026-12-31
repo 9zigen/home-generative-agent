@@ -1959,20 +1959,23 @@ _PLAY_VERBS = (
     r"запусти(?:те|ть)?|вруби(?:те|ть)?)\b"
 )
 PLAY_VERB_REGEX = rf"(?i)\b{_PLAY_VERBS}"
-# What such a verb can act on that is not music: a device, pause, volume,
-# heating or the alarm. Whole words only, so Светлана is not read as a light.
+# What such a verb can act on that is not music: a device, pause, heating or
+# the alarm. Whole words only, so Светлана is not read as a light.
 _NOT_MUSIC = (
     r"(?:свет(?:а|у|ом)?|светильник(?:а|и|ов)?|ламп(?:а|у|ы|е|очк\w*)?|"  # noqa: RUF001
     r"люстр(?:а|у|ы)|подсветк(?:а|у|и)|вентилятор(?:а|ы)?|кондиционер(?:а|ы)?|"  # noqa: RUF001
     r"чайник(?:а)?|розетк(?:а|у|и)|обогрев(?:а|атель|атели)?|увлажнител(?:ь|и)|"  # noqa: RUF001
     r"пылесос(?:а)?|телевизор(?:а|ы)?|таймер(?:а|ы)?|будильник(?:а|и)?|"  # noqa: RUF001
-    r"пауз(?:у|е)|громкост(?:ь|и)|звук(?:а)?|отоплени(?:е|я)|сигнализаци(?:ю|я|и))\b"  # noqa: RUF001
+    r"пауз(?:у|е)|отоплени(?:е|я)|сигнализаци(?:ю|я|и))\b"  # noqa: RUF001
 )
 # The verb with such an object. It is cut out before looking for another play
 # verb, so "выключи свет и включи Queen" still asks for music. Without this a
 # switching command would carry the music tool: a longer prompt for nothing.
 NOT_MUSIC_COMMAND_REGEX = (
     rf"(?i)\b{_PLAY_VERBS}\s+(?:(?!(?:и|а|and)\b)\w+\s+){{0,4}}?{_NOT_MUSIC}"  # noqa: RUF001
+    # Volume and sound only as the verb's own object: "включи Queen на полную
+    # громкость" and "включи звук дождя" ask for music.
+    rf"|\b{_PLAY_VERBS}\s+(?:на\s+)?(?:громкост(?:ь|и)|звук(?!\s+(?!(?:на|в)\b)\w))\b"
     r"|\bput on the (?:\w+ ){0,2}(?:lights?|lamps?|fan|plug|heater)\b"
 )
 # A request to do something after a delay ("lock the door in 30 seconds",
